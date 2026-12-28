@@ -551,7 +551,9 @@ export class RemoteService {
   async listSessions(query) {
     const limit = clampInt(queryValue(query, "limit"), DEFAULT_SESSION_LIMIT, 1, MAX_SESSION_LIMIT);
     const cursor = asString(queryValue(query, "cursor"), MAX_CURSOR_LENGTH) ?? null;
-    const result = await this.#call(() => this.bridge.listSessions({ limit, cursor }), "list sessions");
+    const archivedParam = asString(queryValue(query, "archived"), 16);
+    const archived = archivedParam === "include" || archivedParam === "only" ? archivedParam : "hide";
+    const result = await this.#call(() => this.bridge.listSessions({ limit, cursor, archived }), "list sessions");
     const items = Array.isArray(result?.items) ? result.items.filter((row) => isRecord(row) && typeof row.sessionId === "string") : [];
     for (const row of items) {
       this.sessionStates.set(row.sessionId, {
@@ -564,7 +566,31 @@ export class RemoteService {
       ? result.workspaces.filter((workspace) => isRecord(workspace) && typeof workspace.id === "string" && typeof workspace.path === "string")
         .map(({ id, title, path }) => ({ id, title: typeof title === "string" ? title : undefined, path }))
       : undefined;
-    return { items, nextCursor, ...(workspaces ? { workspaces } : {}) };
+    // 归档集合 / 桌面视图只在第一页下发：App 的 readSessionCatalog 只取一次，
+    // 没必要每翻一页都重复几 KB 的顺序数组。
+    const firstPage = cursor === null || cursor === "0";
+    const archivedSessionIds = Array.isArray(result?.archivedSessionIds)
+      ? result.archivedSessionIds.filter((id) => typeof id === "string" && id.length > 0)
+      : undefined;
+    const storedView = typeof this.desktopViewProvider === "function" ? this.desktopViewProvider() : null;
+    let desktopView;
+    if (storedView !== null && storedView !== undefined) {
+      const pinned = typeof this.bridge?.pinnedSessionIds === "function"
+        ? [...this.bridge.pinnedSessionIds()]
+        : undefined;
+      desktopView = {
+        orderBy: storedView.orderBy,
+        sessionOrderByAccount: storedView.sessionOrderByAccount,
+        ...(pinned === undefined ? {} : { pinnedSessionIds: pinned })
+      };
+    }
+    return {
+      items,
+      nextCursor,
+      ...(workspaces ? { workspaces } : {}),
+      ...(firstPage && archivedSessionIds !== undefined ? { archivedSessionIds } : {}),
+      ...(firstPage && desktopView !== undefined ? { desktopView } : {})
+    };
   }
 
   async createSession(body) {
@@ -595,15 +621,17 @@ export class RemoteService {
 
   async forkSession(sessionId, body) {
     const id = requireString(sessionId, 'sessionId', 200);
-    if (!Number.isSafeInteger(body?.atSeq) || body.atSeq < 0) throw apiError('invalid-argument', 'atSeq must be a non-negative safe integer');
+    // Omitted atSeq = fork at the latest completed turn (DSH's own default).
+    const hasAtSeq = body?.atSeq !== undefined;
+    if (hasAtSeq && (!Number.isSafeInteger(body.atSeq) || body.atSeq < 0)) throw apiError('invalid-argument', 'atSeq must be a non-negative safe integer');
     const requestId = requireString(body?.requestId, 'requestId', 200);
-    const key = JSON.stringify([id, body.atSeq, requestId]);
+    const key = JSON.stringify([id, hasAtSeq ? body.atSeq : 'last', requestId]);
     for (const [cachedKey, entry] of this.messageOperations) if (entry.at < this.now() - REQUEST_ID_TTL_MS) this.messageOperations.delete(cachedKey);
     if (this.messageOperations.has(key)) return this.messageOperations.get(key).promise;
     if (this.messageOperations.size >= REQUEST_ID_MAX) throw apiError('rate-limited', 'Too many pending message actions');
     const method = 'forkSession';
     if (typeof this.bridge?.[method] !== 'function') throw apiError('feature-unavailable', '请更新电脑端 DSH Remote 插件后使用消息分支。');
-    const options = { atSeq: body.atSeq, requestId };
+    const options = { requestId, ...(hasAtSeq ? { atSeq: body.atSeq } : {}) };
     const promise = this.#call(() => this.bridge[method](id, options), 'fork session').then(result => {
       if (typeof result?.sessionId !== 'string' || !result.sessionId) throw apiError('internal', 'Host did not return a branch sessionId');
       return { sessionId: result.sessionId };
@@ -838,6 +866,28 @@ export class RemoteService {
     const id = requireString(sessionId, "sessionId", 200);
     const result = await this.#call(() => this.bridge.archiveSession(id), "archive session");
     return { archived: result?.archived !== false, archivedSessionIds: Array.isArray(result?.archivedSessionIds) ? result.archivedSessionIds : [] };
+  }
+
+  async unarchive(sessionId) {
+    const id = requireString(sessionId, "sessionId", 200);
+    const result = await this.#call(() => this.bridge.unarchiveSession(id), "unarchive session");
+    return { archived: result?.archived === true, archivedSessionIds: Array.isArray(result?.archivedSessionIds) ? result.archivedSessionIds : [] };
+  }
+
+  async pin(sessionId, pinned) {
+    const id = requireString(sessionId, "sessionId", 200);
+    const result = await this.#call(() => this.bridge.pinSession(id, pinned === true), pinned === true ? "pin session" : "unpin session");
+    return { pinned: result?.pinned === true, pinnedSessionIds: Array.isArray(result?.pinnedSessionIds) ? result.pinnedSessionIds : [] };
+  }
+
+  async archiveAll(workspaceId) {
+    const id = requireString(workspaceId, "workspaceId", 200);
+    const result = await this.#call(() => this.bridge.archiveAllSessions(id), "archive all sessions");
+    return {
+      archived: result?.archived !== false,
+      archivedSessionIds: Array.isArray(result?.archivedSessionIds) ? result.archivedSessionIds : [],
+      newlyArchivedSessionIds: Array.isArray(result?.newlyArchivedSessionIds) ? result.newlyArchivedSessionIds : []
+    };
   }
 
   async selectModel(sessionId, body) {

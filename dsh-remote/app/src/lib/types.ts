@@ -64,6 +64,10 @@ export interface Capabilities {
   commands?: boolean;
   /** Host can archive (hide) a conversation from every grouping surface. */
   archiveSessions?: boolean;
+  /** Host can pin conversations ahead of unpinned ones (plugin 0.3.53+). */
+  pinSessions?: boolean;
+  /** Host lists archived rows and supports unarchive / archive-all (plugin 0.3.53+). */
+  sessionManage?: boolean;
   /** Host proxies a local web panel (WorkBuddy dashboard) under /v1/panel. */
   panels?: boolean;
   /** Host can report whether this request came over the LAN or Tailscale (0.3.14+). */
@@ -337,6 +341,10 @@ export interface SessionRow {
   running?: boolean;
   active?: boolean;
   blank?: boolean;
+  /** Archived on the desktop: listed only when the archive view includes it. */
+  archived?: boolean;
+  /** Pinned on the desktop: sorted ahead of unpinned rows in its project. */
+  pinned?: boolean;
   agentAvailable?: boolean;
   model?: ModelSelection | null;
   lastMessage?: SessionLastMessage | null;
@@ -353,11 +361,29 @@ export interface WorkspaceRow {
   path: string;
 }
 
+/**
+ * 电脑端会话列表的视图偏好（由插件从桌面渲染器同步下来）。
+ *
+ * 桌面端「手动排序」只存在浏览器本地，Host 没有这份数据；插件把
+ * `dsh.workspace.view.v5` 里的顺序随会话列表一起下发，App 才能和电脑端一致。
+ */
+export interface DesktopView {
+  orderBy?: 'manual' | 'updated';
+  /** 工作区 id / `''`（未分组）/ `__flat_session_order__` -> 会话 id 顺序。 */
+  sessionOrderByAccount?: Record<string, string[]>;
+  /** Host 置顶顺序（最近置顶在前），手动排序里新置顶的会话靠它排。 */
+  pinnedSessionIds?: string[];
+}
+
 export interface SessionListResponse {
   items: SessionRow[];
   nextCursor?: string | null;
   /** Complete desktop project catalog, including projects without conversations. */
   workspaces?: WorkspaceRow[];
+  /** 电脑端已归档的会话 id（不受当前归档视图影响）。 */
+  archivedSessionIds?: string[];
+  /** 电脑端视图偏好；旧插件不提供。 */
+  desktopView?: DesktopView;
 }
 
 /** Session header inside snapshots / details (protocol 3.5, 9.4). */

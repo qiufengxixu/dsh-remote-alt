@@ -1,4 +1,5 @@
-import type { SessionListResponse, SessionRow, WorkspaceRow } from './types.ts';
+import type { DesktopView, SessionListResponse, SessionRow, WorkspaceRow } from './types.ts';
+import { FLAT_SESSION_ORDER_KEY, orderSessionsForDesktop } from './desktop-order.ts';
 
 /** Read every page so child tasks cannot crowd main conversations out of view. */
 export async function readAllSessions(listPage: (cursor?: string) => Promise<SessionListResponse>): Promise<SessionRow[]> {
@@ -6,16 +7,22 @@ export async function readAllSessions(listPage: (cursor?: string) => Promise<Ses
 }
 
 export async function readSessionCatalog(listPage: (cursor?: string) => Promise<SessionListResponse>): Promise<{
-  sessions: SessionRow[]; workspaces?: WorkspaceRow[];
+  sessions: SessionRow[]; workspaces?: WorkspaceRow[]; archivedSessionIds?: string[]; desktopView?: DesktopView;
 }> {
   const rows = new Map<string, SessionRow>();
   const seen = new Set<string>();
   let workspaces: WorkspaceRow[] | undefined;
+  let archivedSessionIds: string[] | undefined;
+  let desktopView: DesktopView | undefined;
   let cursor: string | undefined;
   do {
     const page = await listPage(cursor);
     // Each catalog is complete, independent of the session page size.
     if (Array.isArray(page.workspaces)) workspaces = page.workspaces;
+    if (Array.isArray(page.archivedSessionIds)) {
+      archivedSessionIds = page.archivedSessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
+    }
+    if (page.desktopView !== null && typeof page.desktopView === 'object') desktopView = page.desktopView;
     for (const row of page.items ?? []) {
       if (typeof row?.sessionId === 'string') rows.set(row.sessionId, row);
     }
@@ -25,7 +32,12 @@ export async function readSessionCatalog(listPage: (cursor?: string) => Promise<
       seen.add(cursor);
     }
   } while (cursor);
-  return { sessions: [...rows.values()], workspaces };
+  return {
+    sessions: [...rows.values()],
+    workspaces,
+    ...(archivedSessionIds === undefined ? {} : { archivedSessionIds }),
+    ...(desktopView === undefined ? {} : { desktopView }),
+  };
 }
 
 export interface SessionProject {
@@ -62,7 +74,11 @@ export function sessionProjectId(row: SessionRow): string {
   return cwd ? projectPath(cwd) : '';
 }
 
-export function groupSessionProjects(rows: readonly SessionRow[], workspaces?: readonly WorkspaceRow[]): SessionProject[] {
+export function groupSessionProjects(
+  rows: readonly SessionRow[],
+  workspaces?: readonly WorkspaceRow[],
+  desktopView?: DesktopView,
+): SessionProject[] {
   const projects = new Map<string, SessionProject>();
   for (const workspace of workspaces ?? []) {
     const id = 'workspace:' + workspace.id;
@@ -86,7 +102,12 @@ export function groupSessionProjects(rows: readonly SessionRow[], workspaces?: r
     project.sessions.push(row);
   }
   for (const project of projects.values()) {
-    project.sessions.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    // 有桌面视图时完全按电脑端顺序（含手动排序）；没有时保持 App 原顺序。
+    // 工作区用原始 workspace id 查 sessionOrderByAccount；未分组用空串。
+    const accountKey = project.workspaceId ?? (project.id === '' ? '' : undefined);
+    project.sessions = accountKey === undefined
+      ? orderSessionsForDesktop(project.sessions, '', undefined)
+      : orderSessionsForDesktop(project.sessions, accountKey, desktopView);
   }
   // Keep desktop project order when its complete catalog is available.
   if (workspaces !== undefined) return [...projects.values()];
@@ -126,6 +147,75 @@ export function projectCanCreate(
   hasRealProject: boolean,
 ): boolean {
   return projectCreateTarget(project) !== undefined || !hasRealProject;
+}
+
+export interface SessionProjectTreeEntry {
+  project: SessionProject;
+  depth: number;
+}
+
+/**
+ * Order projects as a workspace tree.
+ *
+ * DSH has no stored parent field: the desktop nests a Workspace under the
+ * nearest registered ancestor of its canonical path. The same rule is applied
+ * here to the paths the host already sends. Projects without a path (未分组 /
+ * 未指定项目) stay at the root.
+ */
+export function treeSessionProjects(projects: readonly SessionProject[]): SessionProjectTreeEntry[] {
+  const paths = projects.map((project) => project.cwd?.trim() ? projectPath(project.cwd.trim()) : '');
+  const parent = projects.map((_, index) => {
+    const own = paths[index];
+    if (!own) return -1;
+    let best = -1;
+    let bestLength = 0;
+    for (let other = 0; other < projects.length; other += 1) {
+      if (other === index) continue;
+      const candidate = paths[other];
+      if (!candidate || candidate === own) continue;
+      if (!own.startsWith(candidate.endsWith('/') ? candidate : candidate + '/')) continue;
+      if (candidate.length > bestLength) {
+        best = other;
+        bestLength = candidate.length;
+      }
+    }
+    return best;
+  });
+  const children = new Map<number, number[]>();
+  const roots: number[] = [];
+  parent.forEach((value, index) => {
+    if (value === -1) {
+      roots.push(index);
+      return;
+    }
+    const list = children.get(value) ?? [];
+    list.push(index);
+    children.set(value, list);
+  });
+  const entries: SessionProjectTreeEntry[] = [];
+  const seen = new Set<number>();
+  const visit = (index: number, depth: number) => {
+    if (seen.has(index)) return;
+    seen.add(index);
+    entries.push({ project: projects[index] as SessionProject, depth });
+    for (const child of children.get(index) ?? []) visit(child, depth + 1);
+  };
+  for (const root of roots) visit(root, 0);
+  // Defensive: a path cycle cannot happen with strict prefixes, but never drop a project.
+  for (let index = 0; index < projects.length; index += 1) visit(index, 0);
+  return entries;
+}
+
+/** One flat list of every session across projects, in the desktop's flat order. */
+export function flattenSessionProjects(
+  projects: readonly SessionProject[],
+  desktopView?: DesktopView,
+): SessionRow[] {
+  return orderSessionsForDesktop(
+    projects.flatMap((project) => project.sessions),
+    FLAT_SESSION_ORDER_KEY,
+    desktopView,
+  );
 }
 
 function projectName(path: string): string {

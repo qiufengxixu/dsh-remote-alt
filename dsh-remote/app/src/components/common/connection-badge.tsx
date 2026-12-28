@@ -1,5 +1,7 @@
-import { View } from 'react-native';
+import { Pressable, View } from 'react-native';
+import { useResolveClassNames } from 'uniwind';
 import { Text } from '../../primitives/text';
+import { RefreshIcon } from './icons';
 
 import type { ConnectionStatus } from '../../lib/types';
 
@@ -17,16 +19,26 @@ const DOT: Record<ConnectionStatus, string> = {
   error: 'bg-destructive',
 };
 
-/** Small connection pill: colored dot + host name + status text. */
+/**
+ * Small connection pill: colored dot + host name + status text.
+ *
+ * `onRefresh` puts a refresh button inside the same pill (设置页顶部用它，
+ * 不再单独放一个「刷新」按钮)。
+ */
 export function ConnectionBadge({
   status,
   hostName,
   compact = false,
+  onRefresh,
+  refreshing = false,
 }: {
   status: ConnectionStatus;
   hostName?: string;
   compact?: boolean;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }) {
+  const { color: mutedColor } = useResolveClassNames('text-muted');
   const label = LABELS[status];
   return (
     <View className="min-w-0 max-w-full flex-row items-center gap-2 rounded-full border border-border bg-surface px-3 py-2">
@@ -34,6 +46,22 @@ export function ConnectionBadge({
       <Text className="shrink text-xs leading-4 text-muted" numberOfLines={1}>
         {compact ? label : hostName ? hostName + ' · ' + label : label}
       </Text>
+      {onRefresh !== undefined ? (
+        <>
+          <View className="h-4 w-px bg-border" />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="刷新"
+            accessibilityState={{ disabled: refreshing, busy: refreshing }}
+            disabled={refreshing}
+            hitSlop={8}
+            onPress={onRefresh}
+            className="active:opacity-60 disabled:opacity-40"
+          >
+            <RefreshIcon size={14} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
+          </Pressable>
+        </>
+      ) : null}
     </View>
   );
 }

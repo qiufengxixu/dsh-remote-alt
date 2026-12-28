@@ -42,6 +42,7 @@ export interface SecureChannel {
 let activeChannel: SecureChannel | null = null;
 /** 断开时也要记住是哪台电脑的地址：避免重连的空档把主机 URL 当第三方链接明文下载。 */
 let knownHostOrigins: string[] = [];
+const channelListeners = new Set<() => void>();
 
 function normalizeOrigins(value: string | string[] | undefined, fallback: string[]): string[] {
   const list = value === undefined ? [] : Array.isArray(value) ? value : [value];
@@ -56,11 +57,32 @@ function normalizeOrigins(value: string | string[] | undefined, fallback: string
 }
 
 export function setSecureChannel(channel: SecureChannel | null): void {
+  const changed = activeChannel !== channel;
   activeChannel = channel;
   if (channel !== null) {
     // 累计记住连过的电脑地址：切电脑/重连的空档也不会把主机 URL 当成第三方链接。
     knownHostOrigins = normalizeOrigins(channel.origins, [...knownHostOrigins, channel.baseUrl]);
   }
+  if (changed) {
+    for (const listener of [...channelListeners]) {
+      try {
+        listener();
+      } catch {
+        // A listener's own error must never break the handshake.
+      }
+    }
+  }
+}
+
+/**
+ * 加密通道建立 / 断开时通知：图片等「要等通道回来才能取」的东西靠它重试，
+ * 而不是在通道暂时为空的那一下把图永久判成「图片暂不可用」。
+ */
+export function subscribeSecureChannel(listener: () => void): () => void {
+  channelListeners.add(listener);
+  return () => {
+    channelListeners.delete(listener);
+  };
 }
 
 export function getSecureChannel(): SecureChannel | null {

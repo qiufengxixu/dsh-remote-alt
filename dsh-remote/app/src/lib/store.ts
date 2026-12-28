@@ -42,6 +42,18 @@ import {
   shouldFollowArchive,
 } from './archive-follow';
 import {
+  DEFAULT_SESSION_GROUPING,
+  DEFAULT_SESSION_VIEW,
+  loadSessionGrouping,
+  loadSessionView,
+  migrateSessionGroupingHostScope,
+  migrateSessionViewHostScope,
+  saveSessionGrouping,
+  saveSessionView,
+  type SessionGrouping,
+  type SessionView,
+} from './session-view';
+import {
   applyLiveFrame,
   liveArchiveIsStale,
   liveFromSnapshot,
@@ -130,6 +142,7 @@ import {
   saveLinePrefs,
   type LinePrefs,
 } from './line-prefs';
+import { resetProbeSession } from './link-probe';
 import { DeadlineError, withDeadline } from './deadline';
 import {
   migrateDownloadHistoryHostScope,
@@ -196,6 +209,7 @@ import type {
   ConnectionState,
   CreateSessionOptions,
   CurrentSessionState,
+  DesktopView,
   Device,
   Health,
   HistoryPage,
@@ -265,11 +279,25 @@ export interface RemoteActions {
   dismissHostChooser(): void;
   /** 重新探测所有电脑端是否在线。 */
   refreshHosts(): Promise<void>;
-  refreshSessions(): Promise<void>;
+  /** silent = 后台确认用：不闪加载态，失败也不弹列表错误条。 */
+  refreshSessions(options?: { silent?: boolean }): Promise<void>;
   createSession(options?: CreateSessionOptions): Promise<string>;
   /** Hide one conversation from both lists (plugin 0.3.11+). */
   archiveSession(sessionId: string): Promise<void>;
-  forkSession(sessionId: string, atSeq: number): Promise<{ sessionId: string }>;
+  /** 归档视图：隐藏已归档 / 显示已归档 / 仅显示已归档（每台电脑单独保存）。 */
+  setSessionView(view: SessionView): Promise<void>;
+  /** 分组方式：按工作区 / 按工作区树 / 单列表（每台电脑单独保存）。 */
+  setSessionGrouping(grouping: SessionGrouping): Promise<void>;
+  /** Restore an archived conversation (plugin 0.3.53+). */
+  unarchiveSession(sessionId: string): Promise<void>;
+  /** Pin or unpin a conversation (plugin 0.3.53+). */
+  pinSession(sessionId: string, pinned: boolean): Promise<void>;
+  /** Rename a conversation. */
+  renameSession(sessionId: string, title: string): Promise<void>;
+  /** Archive every unarchived conversation of one project (plugin 0.3.53+). */
+  archiveAllSessions(workspaceId: string): Promise<number>;
+  /** Omit atSeq to fork at the latest completed turn (plugin 0.3.53+). */
+  forkSession(sessionId: string, atSeq?: number): Promise<{ sessionId: string }>;
   loadMessageFeedback(sessionId: string): Promise<MessageFeedback[]>;
   rateMessage(sessionId: string, messageId: string, rating: 'positive' | 'negative' | null, ifVersion: string | null): Promise<Partial<MessageFeedback>>;
   openSession(id: string): Promise<void>;
@@ -416,7 +444,7 @@ export interface RemoteActions {
     options?: { full?: boolean },
   ): Promise<{ total: number; done: number; skipped: number; failed: number; cancelled: boolean }>;
   /** 一次把多条档案的「持续」关掉（项目级），返回改了几条。 */
-  archiveStopFollowMany(sessionIds: readonly string[]): Promise<number>;
+  archiveStopFollowMany(sessionIds: readonly string[], options?: { quiet?: boolean }): Promise<number>;
   /** 取消正在进行的档案下载（当前会话会在下一个分页边界停下）。 */
   archiveCancel(): void;
   /** 补一次增量：不传 sessionId 就补齐所有「持续」中的档案。 */
@@ -446,6 +474,15 @@ export interface RemoteState {
   hostChooser?: HostSummary[];
   sessions: SessionRow[];
   workspaces?: WorkspaceRow[];
+  /** 电脑端会话排序偏好（插件从桌面视图同步）；旧插件没有。 */
+  desktopView?: DesktopView;
+  /**
+   * 电脑端已归档的会话 id（不受当前归档视图影响）。
+   *
+   * 自动持续下载必须跳过它们：以前只看当前列表，用户把「会话管理」切到
+   * 「全部对话 / 仅显示已归档」后列表里出现归档行，自动下载就把它们也存了。
+   */
+  archivedIds: Record<string, true>;
   sessionsLoading: boolean;
   /** Error from the session list refresh (kept separate from connection.error). */
   sessionsError?: string;
@@ -493,6 +530,10 @@ export interface RemoteState {
   archiveFollowAll: boolean;
   /** 自动删除失效档案（电脑上已经没有的对话）。 */
   archiveAutoOrphans: boolean;
+  /** 会话列表的归档视图（每台电脑单独保存）。 */
+  sessionView: SessionView;
+  /** 会话列表的分组方式（每台电脑单独保存）。 */
+  sessionGrouping: SessionGrouping;
   /** 开了「持续下载整个项目」的项目 id（新会话同样自动存）。 */
   followProjects: Record<string, true>;
   /**
@@ -608,10 +649,16 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   let client: RemoteClient | null = null;
   let restoreInFlight: Promise<boolean> | null = null;
   let sessionGeneration = 0;
+  // 列表刷新的先后顺序：旧的刷新失败不能盖掉后来已经成功的列表，也不能把
+  // 「操作成功后静默确认」已经清掉的错误条重新点亮（2026-12-28）。
+  let sessionsRefreshSeq = 0;
+  let sessionsRefreshApplied = 0;
   let unsubscribers: (() => void)[] = [];
   // True once the SSE stream has opened at least once on this client, so the
   // next open() is a reconnect that must re-open the active session.
   let streamOpened = false;
+  // 换线后新流的 open 超过等待时间才到：到时由 open 处理器补一次会话重订。
+  let reopenOnOpen = false;
   // True while the host still streams the open session to this device. Set when
   // a follow subscription is confirmed, cleared whenever the SSE link or the
   // subscription drops, so resume() only re-subscribes when it is really gone.
@@ -629,6 +676,10 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   // Reconnects that failed in a row. One drop on a relayed link is normal and
   // must not paint the banner; the second one is worth telling the user about.
   let streamFailures = 0;
+  /** 断线/静默时的换线尝试；避免同一次故障同时跑两遍竞速。 */
+  let originFailover: Promise<boolean> | null = null;
+  let originFailoverAt = 0;
+  const ORIGIN_FAILOVER_COOLDOWN_MS = 3000;
   /** 当前连接的主机记录 id（hosts 注册表里的 id）。 */
   let activeHostId: string | undefined;
   /**
@@ -664,8 +715,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     archiveFollowAll: boolean;
     archiveAutoOrphans: boolean;
     followProjects: Record<string, true>;
+    sessionView: SessionView;
+    sessionGrouping: SessionGrouping;
     sessions: SessionRow[];
     workspaces?: WorkspaceRow[];
+    desktopView?: DesktopView;
+    archivedIds: Record<string, true>;
     host?: HostInfo;
     offlineSince?: number;
     draftIds: Record<string, true>;
@@ -691,8 +746,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       archiveFollowAll: state.archiveFollowAll,
       archiveAutoOrphans: state.archiveAutoOrphans,
       followProjects: state.followProjects,
+      sessionView: state.sessionView,
+      sessionGrouping: state.sessionGrouping,
       sessions: state.sessions,
       ...(state.workspaces === undefined ? {} : { workspaces: state.workspaces }),
+      ...(state.desktopView === undefined ? {} : { desktopView: state.desktopView }),
+      archivedIds: state.archivedIds,
       ...(state.host === undefined ? {} : { host: state.host }),
       ...(state.offlineSince === undefined ? {} : { offlineSince: state.offlineSince }),
       draftIds: state.draftIds,
@@ -709,6 +768,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       migrateArchiveHostScope(fromKey, toKey),
       migrateArchiveSettingsHostScope(fromKey, toKey),
       migrateArchiveLimitHostScope(fromKey, toKey),
+      migrateSessionViewHostScope(fromKey, toKey),
+      migrateSessionGroupingHostScope(fromKey, toKey),
       migrateOfflineSnapshotHostScope(fromKey, toKey),
       migrateDownloadHistoryHostScope(fromKey, toKey),
       migrateDownloadSettingsHostScope(fromKey, toKey),
@@ -750,8 +811,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         archiveFollowAll: false,
         archiveAutoOrphans: false,
         followProjects: {},
+        sessionView: DEFAULT_SESSION_VIEW,
+        sessionGrouping: DEFAULT_SESSION_GROUPING,
         sessions: [],
         workspaces: undefined,
+        desktopView: undefined,
+        archivedIds: {},
         host: undefined,
         offlineSince: undefined,
         draftIds: {},
@@ -768,25 +833,33 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         archiveFollowAll: memory.archiveFollowAll,
         archiveAutoOrphans: memory.archiveAutoOrphans,
         followProjects: { ...memory.followProjects },
+        sessionView: memory.sessionView,
+        sessionGrouping: memory.sessionGrouping,
         sessions: memory.sessions,
         workspaces: memory.workspaces,
+        desktopView: memory.desktopView,
+        archivedIds: memory.archivedIds,
         host: memory.host,
         offlineSince: memory.offlineSince,
         draftIds: { ...memory.draftIds },
         sessionsLoading: false,
       });
     }
-    const [followAll, autoOrphans, projects] = await Promise.all([
+    const [followAll, autoOrphans, projects, , sessionView, sessionGrouping] = await Promise.all([
       loadArchiveFollowAll(hostKey),
       loadArchiveAutoDeleteOrphans(hostKey),
       loadFollowedProjects(hostKey),
       loadArchiveTotalLimit(hostKey),
+      loadSessionView(hostKey),
+      loadSessionGrouping(hostKey),
     ]);
     if (activeHostId !== hostKey) return;
     set({
       archiveFollowAll: followAll,
       archiveAutoOrphans: autoOrphans,
       followProjects: projects,
+      sessionView,
+      sessionGrouping,
     });
     await hydrateArchives(hostKey);
     if (activeHostId !== hostKey) return;
@@ -905,6 +978,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
 
   let streamWatch: ReturnType<typeof setInterval> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  // 链路静默看门狗：服务端每 15 s 有一次 ping，20 s 没有任何动静就说明
+  // 当前地址可能已经不能用了；先探测一下别的地址，当前地址也不通就立刻换。
+  let linkWatch: ReturnType<typeof setInterval> | undefined;
+  let lastLinkActivity = 0;
+  const LINK_WATCH_MS = 5000;
+  const LINK_SILENT_MS = 20_000;
   /** Frames delivered for the session that is open right now. */
   let liveFrames = 0;
   let sessionOpenedAt = 0;
@@ -920,6 +999,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
    */
   function noteStreamFrame(): void {
     liveFrames += 1;
+    lastLinkActivity = Date.now();
   }
 
   function stopPolling(): void {
@@ -1080,6 +1160,32 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     (streamWatch as unknown as { unref?: () => void }).unref?.();
   }
 
+  function stopLinkWatch(): void {
+    if (linkWatch !== undefined) {
+      clearInterval(linkWatch);
+      linkWatch = undefined;
+    }
+  }
+
+  /**
+   * 实时链路静默时尽快换线。
+   *
+   * 以前只有 SSE 自己按 1→30 秒退避重连当前地址；局域网突然不可用（手机走出
+   * Wi-Fi、路由器掉了）时，要么等 idle 超时（45 秒），要么一直重试死地址。
+   * 这里用服务端每 15 秒一次的 ping 当心跳：20 秒没心跳就探测所有已知地址，
+   * 当前地址不通而另一个通时立刻切过去（用户 2026-12-28：切换非常慢）。
+   */
+  function startLinkWatch(): void {
+    if (linkWatch !== undefined) return;
+    linkWatch = setInterval(() => {
+      const state = get();
+      if (state.connection.status !== 'connected' || activeToken === null || client === null || !streamLive) return;
+      if (Date.now() - lastLinkActivity < LINK_SILENT_MS) return;
+      void failoverFromBrokenLink(client);
+    }, LINK_WATCH_MS);
+    (linkWatch as unknown as { unref?: () => void }).unref?.();
+  }
+
   /**
    * Load the transcript from /history when the snapshot never arrived.
    *
@@ -1103,6 +1209,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   function detachClient(): void {
     stopOriginWatch();
     stopStreamWatch();
+    stopLinkWatch();
     stopArchiveTimers();
     archiveLiveSubEpoch += 1;
     if (client !== null) {
@@ -1129,6 +1236,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     }
     unsubscribers = [];
     streamOpened = false;
+    reopenOnOpen = false;
     sessionSubscriptionLive = false;
     streamLive = false;
     streamFailures = 0;
@@ -1517,6 +1625,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         host,
         devices: host.devices ?? [],
       }));
+      // 每次连上（可能换了地址）都让设置页的地址探测重新来一次。
+      resetProbeSession();
       void saveConnectionMeta({
         ...meta,
         baseUrl: opened.baseUrl,
@@ -1545,10 +1655,14 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       }
       const snapshot = await loadOfflineSnapshot(activeHostId);
       if (snapshot !== null) {
+        const archivedIds: Record<string, true> = {};
+        for (const row of snapshot.sessions) if (row.archived === true) archivedIds[row.sessionId] = true;
         set({
           ...(snapshot.host === undefined ? {} : { host: snapshot.host }),
           sessions: snapshot.sessions,
           ...(snapshot.workspaces === undefined ? {} : { workspaces: snapshot.workspaces }),
+          desktopView: snapshot.desktopView,
+          archivedIds,
           offlineSince: snapshot.savedAt,
         });
       }
@@ -1612,6 +1726,47 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     return mergeOrigins([connection.baseUrl, connection.altBaseUrl, ...(connection.origins ?? [])], learned);
   }
 
+  /**
+   * 当前地址坏了（实时流断了，或很久没收到任何心跳）时，快速试其他已知地址。
+   *
+   * `chooseOrigin` 会先把缓存作废再竞速：断线前 5 秒内测出的结论可能还指着刚
+   * 失效的地址。只有当前地址确实没应答时才切，避免一次正常抖动把链路换到更慢
+   * 的线路；用户自己禁用某条线路时 `chooseOrigin` 本来就不会选它。
+   */
+  async function failoverFromBrokenLink(broken: RemoteClient): Promise<boolean> {
+    if (client !== broken || activeToken === null) return false;
+    const state = get();
+    if (state.connection.needsPairing === true) return false;
+    const known = knownOrigins(state.connection);
+    if (known.length <= 1) return false;
+    if (originFailover !== null) return originFailover;
+    const now = Date.now();
+    if (now - originFailoverAt < ORIGIN_FAILOVER_COOLDOWN_MS) return false;
+    originFailoverAt = now;
+    const token = activeToken;
+    const hostId = activeHostId;
+    originFailover = (async () => {
+      resetOriginRace();
+      const choice = await chooseOrigin(known);
+      if (client !== broken || activeToken !== token || activeHostId !== hostId) return false;
+      if (choice === null) return false;
+      const current = (get().connection.baseUrl ?? '').toLowerCase();
+      if (choice.origin.toLowerCase() === current) return false;
+      // 当前地址还答得上 /v1/health 说明只是实时流本身抖了一下，交给 SSE 自己
+      // 重连；只有当前地址真不通时才换线。
+      const currentAnswered = choice.attempts.some(
+        (attempt) => attempt.origin.toLowerCase() === current && attempt.ok,
+      );
+      if (currentAnswered) return false;
+      const switched = await switchOrigin(choice.origin, token);
+      if (switched) void get().actions.refreshSessions();
+      return switched;
+    })().catch(() => false).finally(() => {
+      originFailover = null;
+    });
+    return originFailover;
+  }
+
   /** Resolves true once the client's event stream opens (or the deadline passes). */
   function waitForStreamOpen(target: RemoteClient, timeoutMs: number): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
@@ -1667,6 +1822,9 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         error: undefined,
       },
     }));
+    // 换了地址（例如回到 Wi-Fi 从公网切回局域网）：设置页缓存的地址探测结果作废，
+    // 下次打开设置重新测一次，别还挂着旧地址的「（超时）」（用户 2026-12-28）。
+    resetProbeSession();
     const meta = await loadConnectionMeta();
     if (meta) {
       await saveConnectionMeta({
@@ -1679,8 +1837,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     // The follow subscription died with the old socket: re-open it once the new
     // stream is up, or the transcript would freeze while the host keeps running.
     // A fast LAN socket may already be open, in which case there is nothing to wait for.
-    if (sessionId && (streamLive || await waitForStreamOpen(opened.client, 2000))) {
-      await reopenAfterReconnect(sessionId);
+    if (sessionId) {
+      const ready = streamLive || await waitForStreamOpen(opened.client, 2000);
+      if (ready || streamLive) await reopenAfterReconnect(sessionId);
+      // 新地址（例如经过 frp）连上事件流超过 2 秒：不能让会话订阅丢在半路，
+      // 等它 open 时按重连处理（补一次 openSession）。
+      else reopenOnOpen = true;
     }
     void get().actions.refreshLink();
     return true;
@@ -1709,6 +1871,26 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       if (!stale && connection.status === 'connected') return {};
       return { connection: { ...connection, status: 'connected', error: undefined } };
     });
+  }
+
+  /**
+   * 归档 / 取消归档超时后确认结果：电脑端两个操作都是幂等的，超时多半只是响应丢了
+   * （用户 2026-12-28：刷新一下其实已经生效）。隔一会儿静默刷新几次，任意一次看到
+   * 目标状态就算成功，不弹「归档失败 / 取消归档失败」，也不弹列表错误条。
+   */
+  async function confirmSessionState(
+    sessionId: string,
+    applied: (row: SessionRow | undefined, view: SessionView) => boolean,
+  ): Promise<boolean> {
+    const delays = [0, 1000, 3000];
+    for (let index = 0; index < delays.length; index += 1) {
+      const wait = delays[index] ?? 0;
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await get().actions.refreshSessions({ silent: true });
+      const row = get().sessions.find((item) => item.sessionId === sessionId);
+      if (applied(row, get().sessionView)) return true;
+    }
+    return false;
   }
 
   /**
@@ -2093,6 +2275,10 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       archiveFollowAll: false,
       archiveAutoOrphans: false,
       followProjects: {},
+      sessionView: DEFAULT_SESSION_VIEW,
+      sessionGrouping: DEFAULT_SESSION_GROUPING,
+      desktopView: undefined,
+      archivedIds: {},
     });
   }
 
@@ -2267,6 +2453,16 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     const scope = archiveScopeKey();
     const entry = archiveEntry(sessionId);
     if (entry === undefined) return null;
+    // 已归档的会话不自动转成持续（用户 2026-12-28：切到「全部对话 / 仅显示
+    // 已归档」后自动下载把归档行也存了）。用户明确点「持续下载」才用 force 覆盖。
+    if (
+      options.force !== true &&
+      (get().archivedIds[sessionId] === true ||
+        get().sessions.some((row) => row.sessionId === sessionId && row.archived === true))
+    ) {
+      reconcileArchiveLiveFollows();
+      return entry;
+    }
     const projectId = options.projectId ?? entry.projectId ?? null;
     // followProjects 的键是 sessionProjectId() 的形状（workspace:<id> 或 cwd 路径），
     // 而档案/行里存的 projectId 是原始 workspaceId；以前只拿后者查，
@@ -2545,6 +2741,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       if (row.running !== true) continue;
       const entry = state.archives[id];
       if (entry === undefined || entry.mode !== 'follow' || entry.truncated === true) continue;
+      if (state.archivedIds[id] === true || row.archived === true) continue;
       desired.push(id);
     }
     return desired;
@@ -2711,10 +2908,21 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     const global = archiveFollowAll(scope);
     if (!global && !(projectCacheSize() > 0)) return;
     const archives = get().archives;
+    const archivedIds = get().archivedIds;
+    /** 当前视图里看到的归档会话如果还在持续下载，顺手停掉（归档的不自动下载）。 */
+    const stopFollowingArchived: string[] = [];
     for (const row of get().sessions) {
       const id = row.sessionId;
       if (typeof id !== 'string' || id.length === 0) continue;
       if (row.blank === true) continue;
+      // 已归档的会话不进入自动持续下载（2026-12-28）。以前只看当前列表：
+      // 用户把「会话管理」切到「全部对话 / 仅显示已归档」后，归档行出现，
+      // 自动下载就把它们也存了。
+      if (row.archived === true || archivedIds[id] === true) {
+        const entry = archives[id];
+        if (entry?.mode === 'follow' && entry.followStopped !== true) stopFollowingArchived.push(id);
+        continue;
+      }
       // 全局开关管所有项目；只开了某个项目时只管它自己的新会话。
       if (!global && !isProjectFollowed(sessionProjectId(row), scope)) continue;
       if (autoFollowInFlight.has(id)) continue;
@@ -2763,6 +2971,9 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
           autoFollowInFlight.delete(id);
           reconcileArchiveLiveFollows();
         });
+    }
+    if (stopFollowingArchived.length > 0) {
+      void get().actions.archiveStopFollowMany(stopFollowingArchived, { quiet: true }).catch(() => undefined);
     }
   }
 
@@ -2832,7 +3043,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       // 状态帧丢了、后台订阅被上游关掉：每 15 s 至少对齐一次。
       reconcileArchiveLiveFollows();
       const ids = Object.entries(state.archives)
-        .filter(([, entry]) => entry.mode === 'follow' && !entry.truncated)
+        .filter(([id, entry]) => entry.mode === 'follow' && !entry.truncated && state.archivedIds[id] !== true)
         .map(([id]) => id);
       if (ids.length === 0) return;
       const sessionId = ids[archiveSweepCursor % ids.length];
@@ -3033,15 +3244,19 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
 
     offs.push(
       next.on('open', () => {
-        const reconnected = streamOpened;
+        const pendingReopen = reopenOnOpen;
+        reopenOnOpen = false;
+        const reconnected = streamOpened || pendingReopen;
         streamOpened = true;
         streamLive = true;
         streamFailures = 0;
+        lastLinkActivity = Date.now();
         markSessionOpened();
         // The link is healthy: start looking for a better address class (the
         // phone may just have walked back into the home Wi-Fi).
         startOriginWatch();
         startStreamWatch();
+        startLinkWatch();
         set((state) => ({
           connection: { ...state.connection, status: 'connected', error: undefined },
         }));
@@ -3075,14 +3290,16 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         if (streamFailures >= 2) {
           // Two failed attempts in a row: this is not a blip any more.
           setConnectionError(STREAM_UNSTABLE);
-          return;
+        } else {
+          set((state) => ({
+            connection: {
+              ...state.connection,
+              status: state.connection.status === 'error' ? 'error' : 'connecting',
+            },
+          }));
         }
-        set((state) => ({
-          connection: {
-            ...state.connection,
-            status: state.connection.status === 'error' ? 'error' : 'connecting',
-          },
-        }));
+        // 不等 SSE 在死地址上退避重连：马上试其他已知地址，通了就切。
+        void failoverFromBrokenLink(next);
       }),
     );
 
@@ -3132,6 +3349,10 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       noteArchiveLiveDurableEvents(snapshot.sessionId, records);
       syncArchiveLiveSnapshot(snapshot.sessionId, snapshot.assistantStream);
       void appendArchiveEvents(snapshot.sessionId, records);
+    }));
+    // 服务端心跳（每 15 秒）：空闲会话没有别的帧，只有它证明链路还活着。
+    offs.push(next.on('heartbeat', () => {
+      lastLinkActivity = Date.now();
     }));
     offs.push(next.on('event', (payload) => {
       noteStreamFrame();
@@ -3202,6 +3423,10 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         else if (typeof change.sessionId === 'string') {
           archiveLiveSubs.delete(change.sessionId);
           archiveLiveSubInFlight.delete(change.sessionId);
+          const entry = get().archives[change.sessionId];
+          if (entry?.mode === 'follow') {
+            void get().actions.archiveStopFollowMany([change.sessionId], { quiet: true }).catch(() => undefined);
+          }
         }
         reconcileArchiveLiveFollows();
       }),
@@ -3577,7 +3802,9 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       // the link, so it cannot flap between two addresses of the same kind. A
       // running turn is left alone: switching would cut its live stream.
       let raced: OriginChoice | null = null;
-      if (token !== null && known.length > 1 && !get().current.running) {
+      // 回合在跑时通常不换线（会切断实时流）；但实时流本来就已经断了的话，
+      // 换到能用的地址比守着一个死地址等超时好。
+      if (token !== null && known.length > 1 && (!get().current.running || !streamLive)) {
         const choice = await chooseOrigin(known);
         raced = choice;
         const current = connection.baseUrl ?? '';
@@ -3603,6 +3830,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
           connection: { ...state.connection, status: 'connected', host, error: undefined },
           host,
         }));
+        // 回到前台 = 网络可能刚换过：让设置页下次打开时重新探测各地址的延迟。
+        resetProbeSession();
         // 搬家 / 换网之后，宿主的局域网地址随这次 host 一起送到，这里学进 origins。
         learnHostOrigins(host, raced?.attempts.filter((attempt) => attempt.ok).map((attempt) => attempt.origin) ?? []);
         const sessionId = get().current.sessionId;
@@ -3627,9 +3856,11 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         // The address in use is gone: try every other one before showing a
         // banner the user cannot act on. A phone that turned Tailscale off but
         // sits on the home Wi-Fi lands on the LAN address this way.
-        for (const other of known) {
-          if (other.toLowerCase() === current) continue;
-          if (token !== null && await switchOrigin(other, token)) {
+        if (token !== null && known.length > 1) {
+          resetOriginRace();
+          const fallback = await chooseOrigin(known);
+          const other = fallback?.origin;
+          if (other !== undefined && other.toLowerCase() !== current && await switchOrigin(other, token)) {
             void get().actions.refreshSessions();
             return;
           }
@@ -3843,14 +4074,36 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       set({ hosts: summarizeHosts(merged, { online: onlineMap, defaultHostId: defaultId, activeHostId }) });
     },
 
-    async refreshSessions() {
+    async refreshSessions(options) {
+      const silent = options?.silent === true;
       const active = client;
       if (!active || clientHostId !== activeHostId) return;
-      set({ sessionsLoading: true, sessionsError: undefined });
+      const seq = ++sessionsRefreshSeq;
+      if (!silent) set({ sessionsLoading: true, sessionsError: undefined });
+      const view = get().sessionView;
       try {
-        const catalog = await readSessionCatalog((cursor) => active.listSessions({ limit: 100, cursor }));
+        const catalog = await readSessionCatalog((cursor) => active.listSessions({ limit: 100, cursor, archived: view }));
         if (client !== active || clientHostId !== activeHostId) return;
-        set({ ...catalog, sessionsLoading: false, offlineSince: undefined });
+        // 视图在请求途中被改掉：这次结果可能已经是旧的，交给随后那次刷新。
+        if (get().sessionView !== view) return;
+        // 更晚的刷新已经成功过：这份旧结果（尤其是旧失败）不能再盖回去。
+        if (seq < sessionsRefreshApplied) return;
+        sessionsRefreshApplied = seq;
+        const archivedIds: Record<string, true> = {};
+        if (catalog.archivedSessionIds !== undefined) {
+          for (const id of catalog.archivedSessionIds) archivedIds[id] = true;
+        } else {
+          // 旧插件只给当前视图的行：至少把可见的归档行记下来。
+          for (const row of catalog.sessions) if (row.archived === true) archivedIds[row.sessionId] = true;
+        }
+        set({
+          ...catalog,
+          desktopView: catalog.desktopView,
+          archivedIds,
+          sessionsLoading: false,
+          sessionsError: undefined,
+          offlineSince: undefined,
+        });
         // 「持续下载全部」开着：新出现的对话自动开始存。
         scheduleAutoFollow();
         // 列表里的 running 字段也可能是刚恢复窗口时才知道的：顺手对齐后台
@@ -3860,11 +4113,23 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         void pruneOrphanArchives();
         // Keep a last-known list on the phone so the app can still open when the
         // computer is off (see offline-cache.ts).
-        void saveOfflineSnapshot({ host: get().host, sessions: catalog.sessions, workspaces: catalog.workspaces }, activeHostId);
+        void saveOfflineSnapshot({
+          host: get().host,
+          sessions: catalog.sessions,
+          workspaces: catalog.workspaces,
+          desktopView: catalog.desktopView,
+        }, activeHostId);
         // The host just answered: drop a banner left over from a transient drop.
         markLinkHealthy();
       } catch (error) {
         if (client !== active) return;
+        // 已有更晚的刷新在跑（或已经成功）：这次失败属于旧状态，不弹红条。
+        if (seq !== sessionsRefreshSeq || seq < sessionsRefreshApplied) return;
+        if (silent) {
+          set({ sessionsLoading: false });
+          if (isApiError(error) && error.code === 'unauthorized') setConnectionError('认证已失效，请重新配对');
+          return;
+        }
         set({ sessionsLoading: false, sessionsError: describeError(error) });
         if (isApiError(error) && error.code === 'unauthorized') setConnectionError('认证已失效，请重新配对');
       }
@@ -3887,15 +4152,102 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
 
     async archiveSession(sessionId) {
       const active = requireClient();
-      await active.archive(sessionId);
-      // Drop the row immediately: the archive set is durable, so a refresh would
-      // only confirm what the user just saw disappear.
-      set((state) => ({ sessions: removeSessionRow(state.sessions, sessionId) }));
+      let failure: unknown;
+      try {
+        await active.archive(sessionId);
+      } catch (error) {
+        // 归档是幂等的：超时/断线时电脑端可能已经归档成功，只是响应没回来
+        // （2026-12-28 用户遇到「归档失败 连接 Host 超时」，电脑上其实已经归档）。
+        // 刷新列表确认一次，确认已归档就当成功。
+        if (!(isApiError(error) && (error.code === 'timeout' || error.code === 'network'))) throw error;
+        failure = error;
+      }
+      if (failure !== undefined) {
+        const archived = await confirmSessionState(sessionId, (row, view) =>
+          row === undefined ? view !== 'include' : row.archived === true);
+        if (!archived) throw failure;
+        // 静默刷新已经把列表更新成「已归档」了。
+        return;
+      }
+      // 先就地改状态：归档已经成功，后面的列表刷新即使超时也不能让界面停在
+      // 旧状态或弹「请求超时」红条（用户 2026-12-28）。
+      set((state) => {
+        const archivedIds = { ...state.archivedIds, [sessionId]: true as const };
+        if (state.sessionView === 'hide') {
+          return { sessions: removeSessionRow(state.sessions, sessionId), archivedIds, sessionsError: undefined };
+        }
+        return {
+          archivedIds,
+          sessions: state.sessions.map((row) => row.sessionId === sessionId ? { ...row, archived: true } : row),
+          sessionsError: undefined,
+        };
+      });
+      void get().actions.refreshSessions({ silent: true });
+    },
+
+    async setSessionView(view) {
+      const next = await saveSessionView(view, get().hostScope);
+      set({ sessionView: next });
+      await get().actions.refreshSessions();
+    },
+
+    async setSessionGrouping(grouping) {
+      const next = await saveSessionGrouping(grouping, get().hostScope);
+      set({ sessionGrouping: next });
+    },
+
+    async unarchiveSession(sessionId) {
+      try {
+        await requireClient().unarchive(sessionId);
+      } catch (error) {
+        // 同归档：取消归档也是幂等的，超时后静默刷新确认几次，看到恢复了就算成功。
+        if (!(isApiError(error) && (error.code === 'timeout' || error.code === 'network'))) throw error;
+        const restored = await confirmSessionState(sessionId, (row, view) =>
+          row !== undefined ? row.archived !== true : view === 'only');
+        if (!restored) throw error;
+        return;
+      }
+      // 取消归档已经成功：先把行改回来（或从「仅显示已归档」移除），再静默刷新；
+      // 刷新失败不能盖掉成功结果，也不弹列表错误条。
+      set((state) => {
+        const archivedIds = { ...state.archivedIds };
+        delete archivedIds[sessionId];
+        if (state.sessionView === 'only') {
+          return { sessions: removeSessionRow(state.sessions, sessionId), archivedIds, sessionsError: undefined };
+        }
+        return {
+          archivedIds,
+          sessions: state.sessions.map((row) => row.sessionId === sessionId ? { ...row, archived: false } : row),
+          sessionsError: undefined,
+        };
+      });
+      void get().actions.refreshSessions({ silent: true });
+    },
+
+    async pinSession(sessionId, pinned) {
+      await requireClient().pin(sessionId, pinned);
+      await get().actions.refreshSessions();
+    },
+
+    async renameSession(sessionId, title) {
+      await requireClient().rename(sessionId, title);
+      set((state) => ({
+        sessions: state.sessions.map((row) => row.sessionId === sessionId ? { ...row, title } : row),
+      }));
       void get().actions.refreshSessions();
     },
 
+    async archiveAllSessions(workspaceId) {
+      const result = await requireClient().archiveAll(workspaceId);
+      void get().actions.refreshSessions();
+      return Array.isArray(result.newlyArchivedSessionIds) ? result.newlyArchivedSessionIds.length : 0;
+    },
+
     async forkSession(sessionId, atSeq) {
-      const result = await requireClient().forkSession(sessionId, { atSeq, requestId: randomUuid() });
+      const result = await requireClient().forkSession(sessionId, {
+        requestId: randomUuid(),
+        ...(atSeq === undefined ? {} : { atSeq }),
+      });
       void get().actions.refreshSessions();
       return result;
     },
@@ -4834,8 +5186,14 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       void saveArchiveFollowAll(enabled, scope);
       if (enabled) {
         // 先把现在这些全部转成持续，再让以后新建的也自动进来。
-        if (get().sessions.length > 0) {
-          await get().actions.archiveDownloadAll('follow').catch(() => undefined);
+        // 已归档的会话不算「全部」：它们不自动下载（2026-12-28）。
+        const archivedIds = get().archivedIds;
+        const rows = get().sessions.filter(
+          (row) => typeof row.sessionId === 'string' && row.sessionId.length > 0 &&
+            row.archived !== true && archivedIds[row.sessionId] !== true,
+        );
+        if (rows.length > 0) {
+          await get().actions.archiveDownloadProject(rows, '全部对话', 'follow').catch(() => undefined);
         }
         scheduleAutoFollow();
         reconcileArchiveLiveFollows();
@@ -4971,7 +5329,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       return removed;
     },
 
-    async archiveStopFollowMany(sessionIds) {
+    async archiveStopFollowMany(sessionIds, options) {
       const scope = archiveScopeKey();
       const ids = [...new Set(sessionIds)];
       let changed = 0;
@@ -4992,7 +5350,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       }
       for (const id of stopped) forgetArchiveLive(id, { hostKey: scope });
       reconcileArchiveLiveFollows();
-      if (scope === archiveScopeKey()) {
+      if (options?.quiet !== true && scope === archiveScopeKey()) {
         archiveNotice(changed > 0 ? '已停止 ' + changed + ' 个对话的持续下载' : '这些对话没有在持续下载');
       }
       return changed;
@@ -5014,7 +5372,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         return;
       }
       const ids = Object.entries(get().archives)
-        .filter(([, entry]) => entry.mode === 'follow' && !entry.truncated)
+        .filter(([id, entry]) => entry.mode === 'follow' && !entry.truncated && get().archivedIds[id] !== true)
         .map(([id]) => id);
       for (const id of ids) {
         if (scope !== archiveScopeKey()) return;
@@ -5109,6 +5467,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     hosts: [],
     sessions: [],
     workspaces: undefined,
+    desktopView: undefined,
+    archivedIds: {},
     sessionsLoading: false,
     sessionsError: undefined,
     current: createEmptyCurrent(),
@@ -5124,6 +5484,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     archiveFollowAll: false,
     archiveAutoOrphans: false,
     followProjects: {},
+    sessionView: DEFAULT_SESSION_VIEW,
+    sessionGrouping: DEFAULT_SESSION_GROUPING,
     archiveJob: undefined,
     linePrefs: { order: [...DEFAULT_LINE_PREFS.order] } as LinePrefs,
     linePrefsSaved: false,

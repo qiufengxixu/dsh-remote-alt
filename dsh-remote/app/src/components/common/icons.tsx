@@ -62,6 +62,8 @@ export const DownloadIcon = fromFeather('download');
 export const TerminalIcon = fromFeather('terminal');
 export const SearchIcon = fromFeather('search');
 export const UsersIcon = fromFeather('users');
+/** 会话管理（归档视图 / 会话操作）入口。 */
+export const SlidersIcon = fromFeather('sliders');
 
 export const BranchIcon = fromMaterial('BranchIcon');
 export const UsageIcon = fromMaterial('UsageIcon');

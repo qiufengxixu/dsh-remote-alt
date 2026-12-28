@@ -14,6 +14,29 @@ function makeCtx(options) {
       calls.push(request);
       if (settings.fail !== undefined) throw new Error(settings.fail);
       return { archivedSessionIds: [...(settings.archived ?? []), request.sessionId] };
+    },
+    async unarchiveSession(request) {
+      calls.push(request);
+      if (settings.fail !== undefined) throw new Error(settings.fail);
+      return { archivedSessionIds: (settings.archived ?? []).filter((id) => id !== request.sessionId) };
+    },
+    async pinSession(request) {
+      calls.push(request);
+      if (settings.fail !== undefined) throw new Error(settings.fail);
+      return { pinnedSessionIds: [request.sessionId] };
+    },
+    async unpinSession(request) {
+      calls.push(request);
+      if (settings.fail !== undefined) throw new Error(settings.fail);
+      return { pinnedSessionIds: [] };
+    },
+    async archiveAllSessions(request) {
+      calls.push(request);
+      if (settings.fail !== undefined) throw new Error(settings.fail);
+      return {
+        archivedSessionIds: [...(settings.archived ?? []), ...(settings.members ?? [])],
+        newlyArchivedSessionIds: settings.members ?? []
+      };
     }
   };
   const services = new Map([[settings.serviceName ?? 'workspaceController', controller]]);
@@ -50,8 +73,34 @@ test('a host without an archive service reports feature-unavailable', async () =
 test('hostInfo advertises the archive capability and finds a renamed service', () => {
   const direct = makeCtx();
   assert.equal(new DshBridge(direct.ctx, {}).hostInfo().capabilities.archiveSessions, true);
+  assert.equal(new DshBridge(direct.ctx, {}).hostInfo().capabilities.pinSessions, true);
+  assert.equal(new DshBridge(direct.ctx, {}).hostInfo().capabilities.sessionManage, true);
   const renamed = makeCtx({ serviceName: 'workspaces' });
   assert.equal(new DshBridge(renamed.ctx, {}).hostInfo().capabilities.archiveSessions, true);
   const missing = makeCtx({ controller: null });
   assert.equal(new DshBridge(missing.ctx, {}).hostInfo().capabilities.archiveSessions, false);
+  assert.equal(new DshBridge(missing.ctx, {}).hostInfo().capabilities.pinSessions, false);
+  assert.equal(new DshBridge(missing.ctx, {}).hostInfo().capabilities.sessionManage, false);
+});
+
+test('unarchive, pin and archive-all go through the same workspace service', async () => {
+  const { ctx, calls } = makeCtx({ archived: ['s0', 's1'], members: ['s1', 's2'] });
+  const bridge = new DshBridge(ctx, {});
+  assert.deepEqual(await bridge.unarchiveSession('s1'), { archived: false, archivedSessionIds: ['s0'] });
+  assert.deepEqual(await bridge.pinSession('s2', true), { pinned: true, pinnedSessionIds: ['s2'] });
+  assert.deepEqual(await bridge.pinSession('s2', false), { pinned: false, pinnedSessionIds: [] });
+  assert.deepEqual(await bridge.archiveAllSessions('w1'), {
+    archived: true,
+    archivedSessionIds: ['s0', 's1', 's1', 's2'],
+    newlyArchivedSessionIds: ['s1', 's2']
+  });
+  assert.deepEqual(calls, [{ sessionId: 's1' }, { sessionId: 's2' }, { sessionId: 's2' }, { workspaceId: 'w1' }]);
+});
+
+test('session management reports a host without the newer methods as feature-unavailable', async () => {
+  const ctx = { get: () => ({ archiveSession: async () => ({ archivedSessionIds: [] }) }) };
+  const bridge = new DshBridge(ctx, {});
+  await assert.rejects(() => bridge.unarchiveSession('s1'), { code: 'feature-unavailable' });
+  await assert.rejects(() => bridge.pinSession('s1', true), { code: 'feature-unavailable' });
+  await assert.rejects(() => bridge.archiveAllSessions('w1'), { code: 'feature-unavailable' });
 });

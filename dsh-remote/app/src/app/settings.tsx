@@ -14,7 +14,6 @@ import { VoiceSettings } from '../components/chat/voice-settings';
 import { AppearanceSettings } from '../components/appearance/appearance-settings';
 import { DownloadSettingsSection } from '../components/chat/download-settings';
 import { DownloadHistorySection } from '../components/chat/download-history';
-import { Button } from '../components/button';
 import { AppButton } from '../components/common/app-button';
 import { ConnectionBadge } from '../components/common/connection-badge';
 import { ErrorBanner } from '../components/common/error-banner';
@@ -35,7 +34,8 @@ import { workbuddyCheckedAtLabel } from '../lib/workbuddy';
 import { loadWorkBuddyCheck } from '../lib/workbuddy-cache';
 import { LinkAddressList } from '../components/common/link-address-list';
 import { LinePrefsSheet } from '../components/common/line-prefs-sheet';
-import { isDefaultLinePrefs, linePrefsLabel, originKindForLine } from '../lib/line-prefs';
+import { isDefaultLinePrefs, lineKindsOfOrigins, linePrefsLabel, originKindForLine } from '../lib/line-prefs';
+import { classifyOrigin } from '../lib/origin-race';
 import { publicLineName } from '../lib/link-label';
 import { useRemoteStore } from '../lib/store';
 import { PROTOCOL_VERSION, type WorkBuddyCheck } from '../lib/types';
@@ -87,6 +87,28 @@ export default function SettingsScreen() {
   const linePrefsSaved = useRemoteStore((state) => state.linePrefsSaved);
   // 公网这一类的具体名字（樱花 frp / Cloudflare 隧道 / …），认不出来才是「公网」。
   const publicName = publicLineName(host?.publicUrl);
+  // 这一台电脑已知的全部地址（当前 / 备用 / 学到的 / 宿主上报的）。线路顺序只列
+  // 这些地址实际用到的类别；以后多出来的类别（例如开了 Tailscale）会自动出现。
+  const originUrls = [
+    connection.baseUrl,
+    connection.altBaseUrl,
+    ...(connection.origins ?? []),
+    ...(host?.lanUrls ?? []),
+    ...(host?.tailscaleUrl ? [host.tailscaleUrl] : []),
+    ...(host?.publicUrl ? [host.publicUrl] : []),
+  ];
+  const availableLineKinds = lineKindsOfOrigins(originUrls, classifyOrigin);
+  const visibleLineOrder = linePrefs.order.filter(
+    (kind) => availableLineKinds.length === 0 || availableLineKinds.includes(kind),
+  );
+  const shownLinePrefs = visibleLineOrder.length > 0 ? { order: visibleLineOrder } : linePrefs;
+  // 和主页一样：本机别名优先，其次电脑名，最后地址。
+  const activeHost = hosts.find((item) => item.isActive) ??
+    hosts.find((item) => item.isDefault) ??
+    (hosts.length === 1 ? hosts[0] : undefined);
+  const hostName = activeHost !== undefined
+    ? hostDisplayName(activeHost)
+    : host?.name ?? connection.baseUrl;
   // 反馈用的环境信息：只有版本号、手机系统/机型和连接方式（不含 token / 配对码 / 地址）。
   const androidConstants = Platform.OS === 'android'
     ? (Platform.constants as { Brand?: string; Model?: string })
@@ -455,25 +477,21 @@ export default function SettingsScreen() {
 
         {error ? <ErrorBanner message={error} onDismiss={() => setError(undefined)} /> : null}
 
-        <View className="flex-row items-center justify-between">
-          <ConnectionBadge status={connection.status} hostName={host?.name ?? connection.baseUrl} />
-          <Button
-            size="sm"
-            variant="ghost"
-            startIcon={RefreshIcon}
-            disabled={busy || !canAct}
-            onPress={() => void refresh()}
-          >
-            刷新
-          </Button>
+        <View className="flex-row items-center justify-between gap-2 pb-1">
+          <Text className="px-1 text-[11px] font-medium tracking-widest text-muted">连接</Text>
+          <ConnectionBadge
+            status={connection.status}
+            hostName={hostName}
+            onRefresh={() => void refresh()}
+            refreshing={busy || !canAct}
+          />
         </View>
 
-        <GroupLabel text="连接" />
         <SectionCard
           footer={
             <View className="w-full flex-row items-center justify-between gap-3">
               <Text className="flex-1 text-[11px] leading-4 text-muted">
-                {'按顺序自动选：' + linePrefsLabel(linePrefs, publicName) +
+                {'按顺序自动选：' + linePrefsLabel(shownLinePrefs, publicName) +
                   (linePrefsSaved ? '（已保存）' : isDefaultLinePrefs(linePrefs) ? '' : '（仅本次）')}
               </Text>
               {/* 用无内边距的 Pressable（而不是 Button）：Button 自带 px-3，
@@ -498,12 +516,7 @@ export default function SettingsScreen() {
               altBaseUrl: connection.altBaseUrl,
               // 断网时也要把电脑**上次上报**的地址列出来（含 Tailscale）：
               // 否则电脑一关，Tailscale 那行就从卡片上消失了（2026-12-05 反馈）。
-              origins: [
-                ...(connection.origins ?? []),
-                ...(host?.lanUrls ?? []),
-                ...(host?.tailscaleUrl ? [host.tailscaleUrl] : []),
-                ...(host?.publicUrl ? [host.publicUrl] : []),
-              ],
+              origins: originUrls.filter((url): url is string => typeof url === 'string' && url.length > 0),
               originMs: connection.originMs,
               link,
               status: connection.status,
@@ -857,6 +870,7 @@ export default function SettingsScreen() {
         prefs={linePrefs}
         saved={linePrefsSaved}
         publicName={publicName}
+        availableKinds={availableLineKinds}
         onClose={() => setLinesOpen(false)}
         onApply={(next, save) => {
           actions.setLinePrefs(next, save);

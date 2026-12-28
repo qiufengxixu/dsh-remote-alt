@@ -62,7 +62,9 @@ export function LinkAddressList({
     return () => {
       alive = false;
     };
-  }, [key, signature]);
+    // 连接状态 / 当前地址变了（例如从公网切回局域网、回到前台）：缓存可能刚被作废，
+    // 这里要重新起一次探测，不能一直显示上一次的「（超时）」（用户 2026-12-28）。
+  }, [key, signature, input.baseUrl, input.status]);
 
   const cached = signature.length > 0 ? cachedProbe(signature) : null;
   const results = settled !== null && settled.key === key ? settled.results : cached ?? [];

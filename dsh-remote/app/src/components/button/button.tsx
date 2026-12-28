@@ -15,9 +15,10 @@ import Animated, {
 } from "react-native-reanimated";
 import { useResolveClassNames } from "uniwind";
 import { useReducedMotionPreference } from "../../hooks/use-reduced-motion";
+import { useAppearance } from "../../lib/appearance-store";
 import { renderIcon } from "../../primitives/render-icon";
 import { EASE_OUT, motion } from "../../styles/motion";
-import { sizes, variants } from "./button.styles";
+import { effectiveButtonVariant, sizes, variants } from "./button.styles";
 import type {
   ButtonIcon as ButtonIconType,
   ButtonProps,
@@ -130,7 +131,10 @@ export function ButtonRoot({
   const disabled = disabledProp ?? false;
   const reducedMotion = useReducedMotionPreference();
   const animate = !reducedMotion && !disableAnimation;
-  const appearance = variants[variant];
+  const wallpaper = useAppearance((state) => state.wallpaper);
+  const backgroundEnabled = useAppearance((state) => state.backgroundEnabled);
+  const resolvedVariant = effectiveButtonVariant(variant, backgroundEnabled && wallpaper !== undefined);
+  const appearance = variants[resolvedVariant];
   const dimensions = sizes[size];
   const { color } = useResolveClassNames(appearance.label);
 
@@ -165,7 +169,7 @@ export function ButtonRoot({
   const restScale = () => (hovered.value ? HOVER_SCALE : 1);
 
   return (
-    <ButtonContext.Provider value={{ variant, size, color }}>
+    <ButtonContext.Provider value={{ variant: resolvedVariant, size, color }}>
       <AnimatedPressable
         {...props}
         ref={ref}

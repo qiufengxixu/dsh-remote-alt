@@ -13,9 +13,12 @@ import { classifyOrigin } from '../origin-race.ts';
 import {
   LINK_PROBE_TIMEOUT_MS,
   addressLabel,
+  cachedProbe,
   probeAddress,
   probeAddresses,
+  probeOnce,
   probeResultLabel,
+  resetProbeSession,
   sortProbeResults,
 } from '../link-probe.ts';
 
@@ -162,4 +165,27 @@ test('with nothing reachable the order is still stable', () => {
   ];
   assert.deepEqual(sortProbeResults(results).map((row) => row.kind), ['overlay', 'public']);
   assert.deepEqual(sortProbeResults([]), []);
+});
+
+test('probeOnce caches by address set and resetProbeSession() lets the next open re-probe', async () => {
+  resetProbeSession();
+  const urls = ['http://192.168.1.4:8790', 'https://dev.u00000.nyat.app:29191'];
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return { ok: true };
+  }) as unknown as typeof fetch;
+  const first = await probeOnce(urls, classifyOrigin, { fetchImpl });
+  assert.equal(first.length, 2);
+  assert.equal(calls, 2);
+  // 同一批地址、同一次运行：直接吃缓存，不再打网络。
+  await probeOnce(urls, classifyOrigin, { fetchImpl });
+  assert.equal(calls, 2);
+  assert.notEqual(cachedProbe(urls.join('|')), null);
+  // 回到前台 / 换地址后缓存作废：下次要重新测。
+  resetProbeSession();
+  assert.equal(cachedProbe(urls.join('|')), null);
+  await probeOnce(urls, classifyOrigin, { fetchImpl });
+  assert.equal(calls, 4);
+  resetProbeSession();
 });

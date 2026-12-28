@@ -75,6 +75,7 @@ export function pluginDataPathsIn(dir) {
     pairingJson: join(dir, "pairing.json"),
     pairingTxt: join(dir, "pairing.txt"),
     pairingSvg: join(dir, "pairing.svg"),
-    pairingPng: join(dir, "pairing.png")
+    pairingPng: join(dir, "pairing.png"),
+    desktopView: join(dir, "desktop-view.json")
   };
 }

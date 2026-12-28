@@ -127,7 +127,7 @@ test("GET /v1/sessions forwards limit and returns rows", async () => {
     assert.equal(response.status, 200);
     assert.equal(response.body.items.length, 1);
     assert.equal(response.body.nextCursor, null);
-    assert.deepEqual(harness.bridge.listRequests.at(-1), { limit: 5, cursor: null });
+    assert.deepEqual(harness.bridge.listRequests.at(-1), { limit: 5, cursor: null, archived: "hide" });
     assert.equal(response.body.items[0].sessionId, "session-1");
     assert.equal(response.body.items[0].agentPreset, "standard");
   });
@@ -144,6 +144,32 @@ test("GET /v1/sessions preserves all projects independently of conversation pagi
     assert.deepEqual(response.body.workspaces, workspaces);
     harness.bridge.listSessions = async () => ({ items: [], workspaces: [] });
     assert.deepEqual((await request(harness.baseUrl, "/v1/sessions", { token: paired.token })).body.workspaces, []);
+  });
+});
+
+test("GET /v1/sessions carries the desktop view and archived set on the first page only", async () => {
+  await withHarness({}, async (harness) => {
+    const paired = await pairDevice(harness);
+    harness.bridge.sessions.push(makeSessionRow({ sessionId: "session-arch", archived: true }));
+    harness.bridge.pinnedOrder = ["session-1"];
+    harness.runtime.service.desktopViewProvider = () => ({
+      orderBy: "manual",
+      sessionOrderByAccount: { w1: ["session-1", "session-arch"] },
+      updatedAt: 123
+    });
+
+    const first = await request(harness.baseUrl, "/v1/sessions", { token: paired.token });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body.desktopView, {
+      orderBy: "manual",
+      sessionOrderByAccount: { w1: ["session-1", "session-arch"] },
+      pinnedSessionIds: ["session-1"]
+    });
+    assert.deepEqual(first.body.archivedSessionIds, ["session-arch"]);
+
+    const second = await request(harness.baseUrl, "/v1/sessions?cursor=50", { token: paired.token });
+    assert.equal(second.body.desktopView, undefined);
+    assert.equal(second.body.archivedSessionIds, undefined);
   });
 });
 
@@ -256,6 +282,30 @@ test("archiving hides one conversation and reports the resulting archive set", a
     const missing = await request(harness.baseUrl, "/v1/sessions/session-gone/archive", { method: "POST", token: paired.token });
     assert.equal(missing.status, 404);
     assert.equal(missing.body.error.code, "session-not-found");
+  });
+});
+
+test("unarchive, pin, unpin and archive-all forward through the new routes", async () => {
+  await withHarness({}, async (harness) => {
+    const paired = await pairDevice(harness);
+    const unarchived = await request(harness.baseUrl, "/v1/sessions/session-1/unarchive", { method: "POST", token: paired.token });
+    assert.equal(unarchived.status, 200);
+    assert.deepEqual(unarchived.body, { archived: false, archivedSessionIds: [] });
+    const pinned = await request(harness.baseUrl, "/v1/sessions/session-1/pin", { method: "POST", token: paired.token });
+    assert.equal(pinned.status, 200);
+    assert.deepEqual(pinned.body, { pinned: true, pinnedSessionIds: ["session-1"] });
+    const unpinned = await request(harness.baseUrl, "/v1/sessions/session-1/unpin", { method: "POST", token: paired.token });
+    assert.equal(unpinned.status, 200);
+    assert.deepEqual(unpinned.body, { pinned: false, pinnedSessionIds: [] });
+    const all = await request(harness.baseUrl, "/v1/workspaces/ws-1/archive-all", { method: "POST", token: paired.token });
+    assert.equal(all.status, 200);
+    assert.deepEqual(all.body, { archived: true, archivedSessionIds: [], newlyArchivedSessionIds: ["session-1"] });
+    assert.deepEqual(harness.bridge.unarchiveCalls, ["session-1"]);
+    assert.deepEqual(harness.bridge.pinCalls, [
+      { sessionId: "session-1", pinned: true },
+      { sessionId: "session-1", pinned: false },
+    ]);
+    assert.deepEqual(harness.bridge.archiveAllCalls, ["ws-1"]);
   });
 });
 

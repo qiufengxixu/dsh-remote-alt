@@ -4,6 +4,7 @@
  */
 
 import { router, useFocusEffect } from 'expo-router';
+import * as Clipboard from 'expo-clipboard';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { FlatList, Pressable, RefreshControl, View } from 'react-native';
 import { Alert } from '../lib/app-alert';
@@ -15,19 +16,27 @@ import { AppButton } from '../components/common/app-button';
 import { ConnectionBadge } from '../components/common/connection-badge';
 import { ConnectionBanner } from '../components/chat/connection-banner';
 import { ArchiveProjectProgress } from '../components/chat/archive-project-progress';
+import { NoticeToast } from '../components/chat/notice-toast';
 import { EmptyState } from '../components/common/empty-state';
 import { ErrorBanner } from '../components/common/error-banner';
-import { ChatIcon, ChevronUpIcon, ChevronRightIcon, FolderIcon, FolderOpenIcon, SettingsIcon, WarningIcon, WhaleIcon } from '../components/common/icons';
-import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '../components/menu';
+import { ChatIcon, ChevronUpIcon, ChevronRightIcon, FolderIcon, FolderOpenIcon, SettingsIcon, SlidersIcon, WarningIcon, WhaleIcon } from '../components/common/icons';
+import { Menu, MenuContent, MenuItem, MenuLabel, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from '../components/menu';
 import { ScreenFrame, ScreenTitle } from '../components/common/screen';
 import { SkeletonBlock, SkeletonGroup } from '../components/common/skeleton';
 import { HostChooserSheet } from '../components/common/host-chooser-sheet';
+import { SessionRenameSheet } from '../components/common/session-rename-sheet';
 import { describeError } from '../lib/errors';
 import { formatRelativeTime } from '../lib/format';
 import { hostDisplayName } from '../lib/hosts';
 import { archiveBadgeLabel, formatArchiveBytes, isArchiveStale } from '../lib/archive-format';
 import { useRemoteStore } from '../lib/store';
-import { groupSessionProjects, projectCanCreate, projectCreateTarget, type SessionProject } from '../lib/projects';
+import { flattenSessionProjects, groupSessionProjects, projectCanCreate, projectCreateTarget, treeSessionProjects, type SessionProject } from '../lib/projects';
+import {
+  SESSION_GROUPING_CHOICES,
+  SESSION_VIEW_CHOICES,
+  normalizeSessionGrouping,
+  normalizeSessionView,
+} from '../lib/session-view';
 import type { CreateSessionOptions, SessionRow } from '../lib/types';
 import type { ArchiveEntry } from '../lib/archive-format';
 
@@ -48,6 +57,22 @@ function runningPill() {
     <View className="flex-row items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5">
       <View className="h-1.5 w-1.5 rounded-full bg-primary" />
       <Text className="text-[10px] font-medium text-primary">运行中</Text>
+    </View>
+  );
+}
+
+function archivedPill() {
+  return (
+    <View className="flex-row items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5">
+      <Text className="text-[10px] font-medium text-muted">已归档</Text>
+    </View>
+  );
+}
+
+function pinnedPill() {
+  return (
+    <View className="flex-row items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5">
+      <Text className="text-[10px] font-medium text-primary">已置顶</Text>
     </View>
   );
 }
@@ -120,6 +145,9 @@ export default function SessionsScreen() {
 const draftIds = useRemoteStore((state) => state.draftIds);
   const archiveJob = useRemoteStore((state) => state.archiveJob);
   const followProjects = useRemoteStore((state) => state.followProjects);
+  const sessionView = useRemoteStore((state) => state.sessionView);
+  const sessionGrouping = useRemoteStore((state) => state.sessionGrouping);
+  const desktopView = useRemoteStore((state) => state.desktopView);
 
   const { color: mutedColor } = useResolveClassNames('text-muted');
   const { color: primaryColor } = useResolveClassNames('text-primary');
@@ -128,14 +156,57 @@ const draftIds = useRemoteStore((state) => state.draftIds);
 
   const [createError, setCreateError] = useState<string | undefined>();
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const projects = useMemo(() => groupSessionProjects(sessions, workspaces), [sessions, workspaces]);
+  const [renameTarget, setRenameTarget] = useState<SessionRow | undefined>();
+  const projects = useMemo(
+    () => groupSessionProjects(sessions, workspaces, desktopView),
+    [sessions, workspaces, desktopView],
+  );
   // 一个真实项目都没有（只剩未分组 / 未指定项目）时，那个伪项目也要留「新建对话」：
   // 宿主会先尝试建 DSH 的默认项目，建不了就落在未分组 —— 这是唯一可去的地方。
   const hasRealProject = useMemo(
     () => projects.some((project) => project.workspaceId !== undefined || project.cwd !== undefined),
     [projects],
   );
-  const mainSessionCount = projects.reduce((total, project) => total + project.sessions.length, 0);
+  // 归档视图：hide 只留普通对话；only 只留已归档（没有已归档项目的整组不显示）；
+  // include 全部保留（已归档行置灰）。
+  const visibleProjects = useMemo(() => {
+    if (sessionView === 'hide') {
+      return projects
+        .map((project) => ({
+          ...project,
+          sessions: project.sessions.filter((row) => row.archived !== true),
+        }))
+        .filter((project) =>
+          project.sessions.length > 0 || project.workspaceId !== undefined || project.cwd !== undefined);
+    }
+    if (sessionView === 'only') {
+      return projects
+        .map((project) => ({
+          ...project,
+          sessions: project.sessions.filter((row) => row.archived === true),
+        }))
+        .filter((project) => project.sessions.length > 0);
+    }
+    return projects;
+  }, [projects, sessionView]);
+  const mainSessionCount = visibleProjects.reduce((total, project) => total + project.sessions.length, 0);
+  // 列表实际渲染的条目：按工作区 = 每个项目一张卡；按工作区树 = 按路径嵌套；
+  // 单列表 = 所有对话合成一张卡。
+  const flatSessions = useMemo(
+    () => flattenSessionProjects(visibleProjects, desktopView),
+    [visibleProjects, desktopView],
+  );
+  const listEntries = useMemo(() => {
+    if (sessionGrouping === 'tree') return treeSessionProjects(visibleProjects);
+    if (sessionGrouping === 'flat') {
+      if (flatSessions.length === 0) return [];
+      return [{
+        project: { id: '__flat__', name: '全部对话', sessions: flatSessions } as SessionProject,
+        depth: 0,
+      }];
+    }
+    return visibleProjects.map((project) => ({ project, depth: 0 }));
+  }, [flatSessions, sessionGrouping, visibleProjects]);
   // Which session is blocked on an answer. A question wins over an approval
   // because a pending question stops tool execution entirely.
   const pendingBySession = useMemo(() => {
@@ -251,8 +322,73 @@ const draftIds = useRemoteStore((state) => state.draftIds);
     );
   }, [actions, host]);
 
+  const unarchiveRow = useCallback((row: SessionRow) => {
+    void actions.unarchiveSession(row.sessionId).catch((error) => {
+      Alert.alert('取消归档失败', describeError(error));
+    });
+  }, [actions]);
+
+  /** 已归档的对话和电脑端一样不能直接打开；点它先问要不要恢复。 */
+  const openArchived = useCallback((row: SessionRow) => {
+    Alert.alert('已归档对话', '取消归档后才能打开。', [
+      { text: '取消', style: 'cancel' },
+      { text: '取消归档', onPress: () => unarchiveRow(row) },
+    ]);
+  }, [unarchiveRow]);
+
+  const copySessionId = useCallback((row: SessionRow) => {
+    void Clipboard.setStringAsync(row.sessionId)
+      .then(() => actions.notify('Session ID 已复制'))
+      .catch(() => Alert.alert('复制失败', '请稍后再试。'));
+  }, [actions]);
+
+  /** 会话行「分叉会话」：不带 atSeq，由 DSH 取最近一个已完成轮次。 */
+  const forkRow = useCallback((row: SessionRow) => {
+    void actions.forkSession(row.sessionId).then((result) => {
+      router.push({ pathname: '/session/[id]', params: { id: result.sessionId } });
+    }).catch((error) => {
+      Alert.alert('分叉失败', describeError(error));
+    });
+  }, [actions]);
+
+  const submitRename = useCallback((title: string) => {
+    const target = renameTarget;
+    setRenameTarget(undefined);
+    if (target === undefined) return;
+    void actions.renameSession(target.sessionId, title).catch((error) => {
+      Alert.alert('重命名失败', describeError(error));
+    });
+  }, [actions, renameTarget]);
+
+  /** 项目级「归档所有会话」（电脑端工作区菜单里的同一项）。 */
+  const archiveAllProject = useCallback((project: SessionProject) => {
+    const workspaceId = project.workspaceId;
+    if (workspaceId === undefined) return;
+    const count = project.sessions.filter((row) => row.archived !== true).length;
+    if (count === 0) return;
+    Alert.alert(
+      '归档所有会话？',
+      '会把「' + project.name + '」里 ' + count + ' 个对话隐藏；可在「会话管理」里显示已归档并取消归档。',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '归档',
+          style: 'destructive',
+          onPress: () => {
+            void actions.archiveAllSessions(workspaceId)
+              .then((archived) => Alert.alert('已归档', '已归档 ' + archived + ' 个对话。'))
+              .catch((error) => Alert.alert('归档失败', describeError(error)));
+          },
+        },
+      ],
+    );
+  }, [actions]);
+
   const connected = connection.status === 'connected';
-  const showEmpty = !sessionsLoading && projects.length === 0;
+  const canArchive = host?.capabilities?.archiveSessions === true;
+  const canPin = host?.capabilities?.pinSessions === true;
+  const canManage = host?.capabilities?.sessionManage === true;
+  const showEmpty = !sessionsLoading && (sessionGrouping === 'flat' ? flatSessions.length === 0 : visibleProjects.length === 0);
   const error = createError ?? sessionsError;
   // 主页标题 = 当前这台电脑的名字（本机别名优先，其次电脑名，最后地址）。
   // 还没连上时先拿默认电脑 / 唯一的电脑顶一下，标题不会先闪成地址。
@@ -263,6 +399,102 @@ const draftIds = useRemoteStore((state) => state.draftIds);
     ? hostDisplayName(activeHost)
     : host?.name ?? connection.baseUrl ?? '项目';
 
+  /** 一条会话行：项目卡片和「单列表」共用。 */
+  const renderSessionRow = (row: SessionRow) => {
+    const pendingKind = pendingBySession.get(row.sessionId);
+    const entry = archives[row.sessionId];
+    const stale = archiveBehind[row.sessionId] === true || isArchiveStale(entry, row.updatedAt);
+    const title = row.title?.trim() || '未命名对话';
+    return (
+      <View key={row.sessionId} className="flex-row items-center border-b border-border">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={'打开对话 ' + title}
+          accessibilityHint={row.archived ? '已归档，取消归档后才能打开' : pendingKind ? '这个对话正在等你在手机上回答' : '长按可归档'}
+          onPress={() => (row.archived ? openArchived(row) : openSession(row))}
+          onLongPress={() => (row.archived ? openArchived(row) : archiveSession(row))}
+          delayLongPress={400}
+          // 已归档的整行调淡（标题、图标、时间、角标、箭头一起）：开着壁纸和
+          // 「字体增强」时「已归档 = text-muted」和未归档的黑色几乎一样，看不出
+          // 区别（用户 2026-12-28）。未归档保持原样。
+          className={
+            'min-h-16 flex-1 flex-row items-center gap-3 px-4 py-3 active:bg-surface' +
+            (row.archived ? ' opacity-60' : '')
+          }
+        >
+          <ChatIcon size={16} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
+          <View className="flex-1 gap-1">
+            <Text
+              className={'text-sm font-medium leading-5 ' + (row.archived ? 'text-muted' : 'text-foreground')}
+              numberOfLines={2}
+            >
+              {title}
+            </Text>
+            {/* 时间 + 角标放在**第二行**、可换行：以前角标和标题挤在同一行，
+                三个角标（待你回答 + 已下载 · 17.1 MB + 运行中）会把标题压成
+                一两个字、时间被压成竖排（用户 2026-12-10：「提示太多的会挤掉
+                前面的对话名，能不能把提示过多的时候改成两行」）。没有角标时
+                这一行就只有时间，和以前一模一样。 */}
+            <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+              <Text className="text-xs leading-4 text-muted">{formatRelativeTime(row.updatedAt)}</Text>
+              {row.archived ? archivedPill() : null}
+              {row.pinned && !row.archived ? pinnedPill() : null}
+              {pendingKind ? pendingPill(PENDING_LABELS[pendingKind]) : null}
+              {draftIds[row.sessionId] ? draftPill() : null}
+              {entry !== undefined ? archivePill(archiveBadgeLabel(entry, stale), stale) : null}
+              {row.running ? runningPill() : null}
+            </View>
+          </View>
+          <ChevronRightIcon size={14} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
+        </Pressable>
+        <Menu>
+          <MenuTrigger accessibilityLabel={'对话 ' + title + ' 的更多操作'}>
+            <View
+              className={
+                'mr-1 size-9 items-center justify-center rounded-full active:bg-surface' +
+                (row.archived ? ' opacity-60' : '')
+              }
+            >
+              <MoreDots />
+            </View>
+          </MenuTrigger>
+          <MenuContent align="end" width={220}>
+            {!row.archived && canPin ? (
+              <MenuItem
+                onSelect={() => {
+                  void actions.pinSession(row.sessionId, row.pinned !== true).catch((error) => {
+                    Alert.alert('操作失败', describeError(error));
+                  });
+                }}
+              >
+                {row.pinned ? '取消置顶' : '置顶会话'}
+              </MenuItem>
+            ) : null}
+            <MenuItem disabled={!connected} onSelect={() => setRenameTarget(row)}>
+              重命名
+            </MenuItem>
+            <MenuItem disabled={!connected} onSelect={() => forkRow(row)}>
+              分叉会话
+            </MenuItem>
+            <MenuItem onSelect={() => copySessionId(row)}>
+              复制 Session ID
+            </MenuItem>
+            {connected && canArchive ? (
+              <>
+                <MenuSeparator />
+                {row.archived ? (
+                  <MenuItem onSelect={() => unarchiveRow(row)}>取消归档</MenuItem>
+                ) : (
+                  <MenuItem onSelect={() => archiveSession(row)}>归档会话</MenuItem>
+                )}
+              </>
+            ) : null}
+          </MenuContent>
+        </Menu>
+      </View>
+    );
+  };
+
   /**
    * 项目级「下载整个项目的对话」。
    *
@@ -270,7 +502,11 @@ const draftIds = useRemoteStore((state) => state.draftIds);
    * 不再按路径二次猜测归属，存档里记的 projectId 也是每一行的 workspaceId。
    */
   const downloadProject = useCallback((project: SessionProject, mode: 'snapshot' | 'follow' = 'snapshot', full = false) => {
-    const rows = project.sessions.map((row) => ({
+    // 「持续下载整个项目」不把已归档的会话算进来（归档的不自动下载）。
+    const source = mode === 'follow' && !full
+      ? project.sessions.filter((row) => row.archived !== true)
+      : project.sessions;
+    const rows = source.map((row) => ({
       sessionId: row.sessionId,
       title: row.title ?? null,
       workspaceId: row.workspaceId ?? project.workspaceId ?? null,
@@ -377,7 +613,7 @@ const draftIds = useRemoteStore((state) => state.draftIds);
             <WhaleIcon size={34} color={typeof primaryColor === 'string' ? primaryColor : undefined} />
           </View>
         }
-        subtitle={projects.length > 0 ? projects.length + ' 个项目，' + mainSessionCount + ' 个对话' : '展开项目，继续对话'}
+        subtitle={visibleProjects.length > 0 ? visibleProjects.length + ' 个项目，' + mainSessionCount + ' 个对话' : '展开项目，继续对话'}
         right={
           <Button
             size="icon"
@@ -391,11 +627,42 @@ const draftIds = useRemoteStore((state) => state.draftIds);
         }
       />
 
-      <View className="flex-row items-center px-4 pb-4">
+      <View className="flex-row items-center justify-between gap-2 px-4 pb-4">
         <ConnectionBadge
           status={connection.status}
           hostName={hostName}
         />
+        {canManage ? (
+          <Menu>
+            <MenuTrigger accessibilityLabel="会话管理">
+              <View className="flex-row items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-2 active:opacity-70">
+                <SlidersIcon size={14} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
+                <Text className="text-xs leading-4 text-primary">会话管理</Text>
+              </View>
+            </MenuTrigger>
+            <MenuContent align="end" width={280}>
+              <MenuLabel>分组方式</MenuLabel>
+              <MenuRadioGroup
+                value={sessionGrouping}
+                onValueChange={(next) => void actions.setSessionGrouping(normalizeSessionGrouping(next))}
+              >
+                {SESSION_GROUPING_CHOICES.map((choice) => (
+                  <MenuRadioItem key={choice.value} value={choice.value}>{choice.label}</MenuRadioItem>
+                ))}
+              </MenuRadioGroup>
+              <MenuSeparator />
+              <MenuLabel>筛选会话</MenuLabel>
+              <MenuRadioGroup
+                value={sessionView}
+                onValueChange={(next) => void actions.setSessionView(normalizeSessionView(next))}
+              >
+                {SESSION_VIEW_CHOICES.map((choice) => (
+                  <MenuRadioItem key={choice.value} value={choice.value}>{choice.label}</MenuRadioItem>
+                ))}
+              </MenuRadioGroup>
+            </MenuContent>
+          </Menu>
+        ) : null}
       </View>
 
       {connection.needsPairing ? (
@@ -452,15 +719,15 @@ const draftIds = useRemoteStore((state) => state.draftIds);
       ) : null}
 
       <FlatList
-        data={projects}
+        data={listEntries}
         className="flex-1"
         extraData={expanded}
-        keyExtractor={(item) => item.id}
+        keyExtractor={(item) => item.project.id}
         contentContainerClassName="px-4 pb-4"
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={sessionsLoading && projects.length > 0}
+            refreshing={sessionsLoading && mainSessionCount > 0}
             onRefresh={() => void actions.refreshSessions()}
             tintColor={typeof primaryColor === 'string' ? primaryColor : undefined}
             colors={typeof primaryColor === 'string' ? [primaryColor] : undefined}
@@ -471,12 +738,35 @@ const draftIds = useRemoteStore((state) => state.draftIds);
         ListEmptyComponent={
           showEmpty ? (
             connected ? (
-              <EmptyState
-                icon={<ChatIcon size={24} color={typeof primaryColor === 'string' ? primaryColor : undefined} />}
-                title="还没有会话"
-                description="在电脑上打开一个项目，或在这里直接新建一个会话。"
-                action={<AppButton onPress={() => void createSession()}>新建会话</AppButton>}
-              />
+              sessionView === 'only' ? (
+                <EmptyState
+                  icon={<ChatIcon size={24} color={typeof primaryColor === 'string' ? primaryColor : undefined} />}
+                  title="暂无已归档会话"
+                  action={
+                    <AppButton variant="outline" onPress={() => void actions.setSessionView('hide')}>
+                      查看其他会话
+                    </AppButton>
+                  }
+                />
+              ) : sessionGrouping === 'flat' && hasRealProject ? (
+                <EmptyState
+                  icon={<ChatIcon size={24} color={typeof primaryColor === 'string' ? primaryColor : undefined} />}
+                  title="还没有会话"
+                  description="切回「按工作区」后选择项目新建。"
+                  action={
+                    <AppButton variant="outline" onPress={() => void actions.setSessionGrouping('workspace')}>
+                      按工作区查看
+                    </AppButton>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<ChatIcon size={24} color={typeof primaryColor === 'string' ? primaryColor : undefined} />}
+                  title="还没有会话"
+                  description="在电脑上打开一个项目，或在这里直接新建一个会话。"
+                  action={<AppButton onPress={() => void createSession()}>新建会话</AppButton>}
+                />
+              )
             ) : (
               <EmptyState
                 icon={
@@ -510,170 +800,162 @@ const draftIds = useRemoteStore((state) => state.draftIds);
           ) : undefined
         }
         renderItem={({ item }) => {
+          const project = item.project;
+          const depth = item.depth;
+          // 单列表：没有项目头，所有对话在一张卡里。
+          if (project.id === '__flat__') {
+            return (
+              <View className="overflow-hidden rounded-2xl border border-border bg-surface">
+                {project.sessions.map((row) => renderSessionRow(row))}
+              </View>
+            );
+          }
           // 这个项目里已经下载的部分：条数、总大小、以及「有几条电脑上又更新了」。
-          const archived = item.sessions
+          const archived = project.sessions
             .map((row) => archives[row.sessionId])
             .filter((entry): entry is ArchiveEntry => entry !== undefined);
           const archivedBytes = archived.reduce((sum, entry) => sum + entry.bytes, 0);
-          const staleCount = item.sessions.filter(
+          const staleCount = project.sessions.filter(
             (row) => archiveBehind[row.sessionId] === true || isArchiveStale(archives[row.sessionId], row.updatedAt),
           ).length;
           // 有任一条在「持续下载」中，菜单就把那一项变成「停止持续下载」（和对话里一致）。
-          const followingCount = item.sessions.filter((row) => archives[row.sessionId]?.mode === 'follow').length;
+          const followingCount = project.sessions.filter((row) => archives[row.sessionId]?.mode === 'follow').length;
           // 项目本身是不是「持续下载中」（新会话也会自动存）。
-          const projectFollowing = followProjects[item.id] === true;
+          const projectFollowing = followProjects[project.id] === true;
           // 项目里还有几条对话留着草稿：折叠状态下也要看得出来。
-          const draftCount = item.sessions.filter((row) => draftIds[row.sessionId] === true).length;
+          const draftCount = project.sessions.filter((row) => draftIds[row.sessionId] === true).length;
           // 真实项目用自己的 workspace/cwd；未分组这类伪项目只在没有真实项目时才给入口。
-          const createTarget = projectCreateTarget(item);
-          const canCreate = connected && projectCanCreate(item, hasRealProject);
+          const createTarget = projectCreateTarget(project);
+          const canCreate = connected && projectCanCreate(project, hasRealProject);
           return (
-          <View className="overflow-hidden rounded-2xl border border-border bg-surface">
-            <View className="gap-2 p-4">
-              <View className="flex-row items-center gap-2">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={'项目 ' + item.name + '，' + item.sessions.length + ' 个对话'}
-                  accessibilityState={{ expanded: expanded.has(item.id) }}
-                  onPress={() => setExpanded((current) => {
-                    const next = new Set(current);
-                    if (next.has(item.id)) next.delete(item.id);
-                    else next.add(item.id);
-                    return next;
-                  })}
-                  className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
-                >
-                  {expanded.has(item.id) ? <FolderOpenIcon size={20} /> : <FolderIcon size={20} />}
-                  <Text className="flex-1 text-base font-semibold text-foreground" numberOfLines={1}>{item.name}</Text>
-                  {item.sessions.some((row) => pendingBySession.has(row.sessionId))
-                    ? pendingPill('待你回答')
-                    : item.sessions.some((row) => row.running) ? runningPill() : null}
-                  {draftCount > 0 ? draftPill(draftCount) : null}
-                  {expanded.has(item.id)
-                    ? <ChevronUpIcon size={18} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
-                    : <ChevronRightIcon size={16} color={typeof mutedColor === 'string' ? mutedColor : undefined} />}
-                </Pressable>
-                <Menu>
-                  <MenuTrigger accessibilityLabel={'项目 ' + item.name + ' 的更多操作'}>
-                    <View className="size-9 items-center justify-center rounded-full active:bg-background">
-                      <MoreDots />
-                    </View>
-                  </MenuTrigger>
-                  <MenuContent align="end" width={280}>
-                    <MenuLabel>
-                      {'离线档案 · ' + archived.length + '/' + item.sessions.length + ' 个对话' +
-                        (archivedBytes > 0 ? ' · ' + formatArchiveBytes(archivedBytes) : '') +
-                        (staleCount > 0 ? ' · ' + staleCount + ' 个有新内容' : '')}
-                    </MenuLabel>
-                    <MenuItem
-                      disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
-                      onSelect={() => downloadProject(item)}
+            // 按工作区树时子项目向右缩进；按工作区 / 单列表 depth 恒为 0。
+            <View style={{ marginLeft: depth * 14 }}>
+              <View className="overflow-hidden rounded-2xl border border-border bg-surface">
+                <View className="gap-2 p-4">
+                  <View className="flex-row items-center gap-2">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={'项目 ' + project.name + '，' + project.sessions.length + ' 个对话'}
+                      accessibilityState={{ expanded: expanded.has(project.id) }}
+                      onPress={() => setExpanded((current) => {
+                        const next = new Set(current);
+                        if (next.has(project.id)) next.delete(project.id);
+                        else next.add(project.id);
+                        return next;
+                      })}
+                      className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-80"
                     >
-                      下载整个项目的对话
-                    </MenuItem>
-                    <MenuItem
-                      disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
-                      onSelect={() => redownloadProject(item)}
-                    >
-                      重新下载整个项目
-                    </MenuItem>
-                    {/* 和对话里一样：持续下载 ⇄ 停止持续下载 是同一个位置的两态。 */}
-                    {projectFollowing || followingCount > 0 ? (
-                      <MenuItem onSelect={() => stopProjectFollow(item)}>停止持续下载</MenuItem>
-                    ) : (
-                      <MenuItem
-                        disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
-                        onSelect={() => downloadProject(item, 'follow')}
-                      >
-                        持续下载整个项目
-                      </MenuItem>
-                    )}
-                    <MenuItem
-                      disabled={!item.sessions.some((row) => archives[row.sessionId] !== undefined)}
-                      onSelect={() => deleteProjectArchives(item)}
-                    >
-                      删除这个项目的离线档案
-                    </MenuItem>
-                    {createTarget !== undefined ? (
-                      <>
-                        <MenuSeparator />
-                        <MenuItem disabled={!connected} onSelect={() => void createSession(createTarget)}>
-                          在此项目新建对话
+                      {expanded.has(project.id) ? <FolderOpenIcon size={20} /> : <FolderIcon size={20} />}
+                      <Text className="flex-1 text-base font-semibold text-foreground" numberOfLines={1}>{project.name}</Text>
+                      {project.sessions.some((row) => pendingBySession.has(row.sessionId))
+                        ? pendingPill('待你回答')
+                        : project.sessions.some((row) => row.running) ? runningPill() : null}
+                      {draftCount > 0 ? draftPill(draftCount) : null}
+                      {expanded.has(project.id)
+                        ? <ChevronUpIcon size={18} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
+                        : <ChevronRightIcon size={16} color={typeof mutedColor === 'string' ? mutedColor : undefined} />}
+                    </Pressable>
+                    <Menu>
+                      <MenuTrigger accessibilityLabel={'项目 ' + project.name + ' 的更多操作'}>
+                        <View className="size-9 items-center justify-center rounded-full active:bg-background">
+                          <MoreDots />
+                        </View>
+                      </MenuTrigger>
+                      <MenuContent align="end" width={280}>
+                        <MenuLabel>
+                          {'离线档案 · ' + archived.length + '/' + project.sessions.length + ' 个对话' +
+                            (archivedBytes > 0 ? ' · ' + formatArchiveBytes(archivedBytes) : '') +
+                            (staleCount > 0 ? ' · ' + staleCount + ' 个有新内容' : '')}
+                        </MenuLabel>
+                        <MenuItem
+                          disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
+                          onSelect={() => downloadProject(project)}
+                        >
+                          下载整个项目的对话
                         </MenuItem>
-                      </>
-                    ) : null}
-                  </MenuContent>
-                </Menu>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={'展开或收起项目 ' + item.name}
-                accessibilityState={{ expanded: expanded.has(item.id) }}
-                onPress={() => setExpanded((current) => {
-                  const next = new Set(current);
-                  if (next.has(item.id)) next.delete(item.id);
-                  else next.add(item.id);
-                  return next;
-                })}
-                className="gap-2 active:opacity-80"
-              >
-                <Text className="text-xs leading-[18px] text-muted" numberOfLines={2}>{item.cwd ?? '未指定工作目录'}</Text>
-                <Text className="text-xs leading-4 text-muted">
-                  {item.sessions.length + ' 个对话'}
-                  {archivedBytes > 0 ? ' · 已下载 ' + formatArchiveBytes(archivedBytes) : ''}
-                  {staleCount > 0 ? ' · ' + staleCount + ' 个有新内容' : ''}
-                </Text>
-              </Pressable>
-            </View>
-            {expanded.has(item.id) ? (
-              // No fill of its own: the card already paints one, and stacking two
-              // translucent surfaces over the wallpaper made every conversation
-              // look whiter than the folder it belongs to.
-              <View className="border-t border-border">
-                {/* 新建对话：还在文件夹里面，但提到展开后的最上面 —— 以前在列表最底部，
-                    对话一多就得滚到底才看得见。样式和原来一样：整行宽、文字按钮。 */}
-                {canCreate ? (
+                        <MenuItem
+                          disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
+                          onSelect={() => redownloadProject(project)}
+                        >
+                          重新下载整个项目
+                        </MenuItem>
+                        {/* 和对话里一样：持续下载 ⇄ 停止持续下载 是同一个位置的两态。 */}
+                        {projectFollowing || followingCount > 0 ? (
+                          <MenuItem onSelect={() => stopProjectFollow(project)}>停止持续下载</MenuItem>
+                        ) : (
+                          <MenuItem
+                            disabled={!connected || (archiveJob !== undefined && archiveJob.kind === 'project')}
+                            onSelect={() => downloadProject(project, 'follow')}
+                          >
+                            持续下载整个项目
+                          </MenuItem>
+                        )}
+                        <MenuItem
+                          disabled={!project.sessions.some((row) => archives[row.sessionId] !== undefined)}
+                          onSelect={() => deleteProjectArchives(project)}
+                        >
+                          删除这个项目的离线档案
+                        </MenuItem>
+                        {createTarget !== undefined ? (
+                          <>
+                            <MenuSeparator />
+                            <MenuItem disabled={!connected} onSelect={() => void createSession(createTarget)}>
+                              在此项目新建对话
+                            </MenuItem>
+                          </>
+                        ) : null}
+                        {canManage && connected && project.workspaceId !== undefined
+                          && project.sessions.some((row) => row.archived !== true) ? (
+                            <>
+                              <MenuSeparator />
+                              <MenuItem onSelect={() => archiveAllProject(project)}>归档所有会话</MenuItem>
+                            </>
+                          ) : null}
+                      </MenuContent>
+                    </Menu>
+                  </View>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={'在项目 ' + item.name + ' 中新建对话'}
-                    onPress={() => void createSession(createTarget)}
-                    className="min-h-12 flex-row items-center justify-center gap-2 border-b border-border px-4 py-3 active:bg-surface"
+                    accessibilityLabel={'展开或收起项目 ' + project.name}
+                    accessibilityState={{ expanded: expanded.has(project.id) }}
+                    onPress={() => setExpanded((current) => {
+                      const next = new Set(current);
+                      if (next.has(project.id)) next.delete(project.id);
+                      else next.add(project.id);
+                      return next;
+                    })}
+                    className="gap-2 active:opacity-80"
                   >
-                    <Text className="text-sm font-medium text-primary">新建对话</Text>
+                    <Text className="text-xs leading-[18px] text-muted" numberOfLines={2}>{project.cwd ?? '未指定工作目录'}</Text>
+                    <Text className="text-xs leading-4 text-muted">
+                      {project.sessions.length + ' 个对话'}
+                      {archivedBytes > 0 ? ' · 已下载 ' + formatArchiveBytes(archivedBytes) : ''}
+                      {staleCount > 0 ? ' · ' + staleCount + ' 个有新内容' : ''}
+                    </Text>
                   </Pressable>
+                </View>
+                {expanded.has(project.id) ? (
+                  // No fill of its own: the card already paints one, and stacking two
+                  // translucent surfaces over the wallpaper made every conversation
+                  // look whiter than the folder it belongs to.
+                  <View className="border-t border-border">
+                    {/* 新建对话：还在文件夹里面，但提到展开后的最上面 —— 以前在列表最底部，
+                        对话一多就得滚到底才看得见。样式和原来一样：整行宽、文字按钮。 */}
+                    {canCreate ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={'在项目 ' + project.name + ' 中新建对话'}
+                        onPress={() => void createSession(createTarget)}
+                        className="min-h-12 flex-row items-center justify-center gap-2 border-b border-border px-4 py-3 active:bg-surface"
+                      >
+                        <Text className="text-sm font-medium text-primary">新建对话</Text>
+                      </Pressable>
+                    ) : null}
+                    {project.sessions.map((row) => renderSessionRow(row))}
+                  </View>
                 ) : null}
-                {item.sessions.map((row) => {
-                  const pendingKind = pendingBySession.get(row.sessionId);
-                  const entry = archives[row.sessionId];
-                  const stale = archiveBehind[row.sessionId] === true || isArchiveStale(entry, row.updatedAt);
-                  return (
-                    <Pressable key={row.sessionId} accessibilityRole="button" accessibilityLabel={'打开对话 ' + (row.title || '未命名对话')}
-                      accessibilityHint={pendingKind ? '这个对话正在等你在手机上回答' : '长按可归档'}
-                      onPress={() => openSession(row)} onLongPress={() => archiveSession(row)} delayLongPress={400}
-                      className="min-h-16 flex-row items-center gap-3 border-b border-border px-4 py-3 active:bg-surface">
-                      <ChatIcon size={16} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
-                      <View className="flex-1 gap-1">
-                        <Text className="text-sm font-medium leading-5 text-foreground" numberOfLines={2}>{row.title?.trim() || '未命名对话'}</Text>
-                        {/* 时间 + 角标放在**第二行**、可换行：以前角标和标题挤在同一行，
-                            三个角标（待你回答 + 已下载 · 17.1 MB + 运行中）会把标题压成
-                            一两个字、时间被压成竖排（用户 2026-12-10：「提示太多的会挤掉
-                            前面的对话名，能不能把提示过多的时候改成两行」）。没有角标时
-                            这一行就只有时间，和以前一模一样。 */}
-                        <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
-                          <Text className="text-xs leading-4 text-muted">{formatRelativeTime(row.updatedAt)}</Text>
-                          {pendingKind ? pendingPill(PENDING_LABELS[pendingKind]) : null}
-                          {draftIds[row.sessionId] ? draftPill() : null}
-                          {entry !== undefined ? archivePill(archiveBadgeLabel(entry, stale), stale) : null}
-                          {row.running ? runningPill() : null}
-                        </View>
-                      </View>
-                      <ChevronRightIcon size={14} color={typeof mutedColor === 'string' ? mutedColor : undefined} />
-                    </Pressable>
-                  );
-                })}
               </View>
-            ) : null}
-          </View>
+            </View>
           );
         }}
       />
@@ -689,6 +971,18 @@ const draftIds = useRemoteStore((state) => state.draftIds);
         }}
         onClose={() => actions.dismissHostChooser()}
       />
+
+      <SessionRenameSheet
+        visible={renameTarget !== undefined}
+        initial={renameTarget?.title?.trim() ?? ''}
+        onClose={() => setRenameTarget(undefined)}
+        onSubmit={submitRename}
+      />
+
+      {/* Session ID 复制的轻提示（和对话页同一个 NoticeToast）。 */}
+      <View pointerEvents="box-none" className="absolute bottom-6 left-0 right-0 items-center px-6">
+        <NoticeToast />
+      </View>
 
     </ScreenFrame>
   );

@@ -25,6 +25,15 @@ export const variants: Record<
 };
 
 /**
+ * 有背景图时 primary 自动改用 tonal：一张壁纸上唯一一块不透明纯色按钮会
+ * 非常突兀（用户 2026-12-28：「永久保存的按钮没有适配背景」）。没有壁纸
+ * （或背景开关关闭）时保持原来的实心主按钮，纯色界面不受影响。
+ */
+export function effectiveButtonVariant(variant: ButtonVariant, hasWallpaper: boolean): ButtonVariant {
+  return variant === "primary" && hasWallpaper ? "tonal" : variant;
+}
+
+/**
  * Visible heights match beUI web (32, 40, 48). `hitSlop` tops the touch area up
  * to 48 points; content may grow taller for larger text.
  */

@@ -96,7 +96,11 @@ export function RemoteImage({ image }: { image: TranscriptImage }) {
   const base = useRemoteStore(s => s.connection.baseUrl);
   const { save, busy } = useSaveDownload();
   const { find } = useDownloaded();
-  const [failed, setFailed] = useState(false);
+  // 哪一张「显示用的 URI」加载失败了：换了图（或重新取到文件）就自然不算失败，
+  // 不用 effect 去清状态（react-hooks/set-state-in-effect）。
+  const [failedUri, setFailedUri] = useState<string | undefined>();
+  /** 点「图片暂不可用」重试：+1 让 useSecureImage 重新取一次。 */
+  const [retry, setRetry] = useState(0);
   // The picture's own shape decides the height: a tall picture used to be squeezed
   // into 220 dp and read as a thumbnail, which is what 0.4.10 fixes.
   const [box, setBox] = useState(0);
@@ -108,7 +112,8 @@ export function RemoteImage({ image }: { image: TranscriptImage }) {
   const uri = image.data ? (image.data.startsWith('data:') ? image.data : 'data:' + (image.mediaType ?? 'image/jpeg') + ';base64,' + image.data) :
     image.attachmentId && base ? base.replace(/\/+$/, '') + '/v1/attachments/' + encodeURIComponent(image.attachmentId) :
     remote ?? (path && base && sessionId ? workspaceFileUrl(base, sessionId, path) : /^data:/i.test(image.url ?? '') ? image.url : undefined);
-  const shown = useSecureImage(uri);
+  const shown = useSecureImage(uri, retry);
+  const failed = failedUri !== undefined && failedUri === shown;
   const authenticated = !!uri && shown === uri && !!base && (uri.startsWith(base.replace(/\/+$/, '') + '/v1/'));
   const headers = authenticated ? { Authorization: 'Bearer ' + getActiveToken() } : undefined;
   // Only real downloads can be saved; inline data: previews have no source URL.
@@ -120,15 +125,18 @@ export function RemoteImage({ image }: { image: TranscriptImage }) {
   const height = ratio > 0 && box > 0
     ? Math.min(IMAGE_MAX_HEIGHT, Math.max(IMAGE_MIN_HEIGHT, box / ratio))
     : IMAGE_FALLBACK_HEIGHT;
-  const openable = !!uri && !failed;
+  const openable = !!uri && !!shown && !failed;
+  const retryable = !!uri && !openable;
   return <View className="my-1 overflow-hidden rounded-xl bg-surface" onLayout={(event) => setBox(event.nativeEvent.layout.width)}>
     <Pressable
-      onPress={openable ? () => setViewer(true) : undefined}
+      onPress={openable ? () => setViewer(true) : retryable ? () => { setFailedUri(undefined); setRetry((value) => value + 1); } : undefined}
       accessibilityRole={openable ? 'button' : 'image'}
-      accessibilityLabel={(image.name ?? '图片') + (openable ? '，点按查看大图' : '')}
+      accessibilityLabel={(image.name ?? '图片') + (openable ? '，点按查看大图' : retryable ? '，点按重试' : '')}
       className="overflow-hidden rounded-xl"
     >
-      {!uri || !shown || failed ? <Text className="p-4 text-xs text-muted">图片暂不可用</Text> : <Image
+      {!uri || !shown || failed ? (
+        <Text className="p-4 text-xs text-muted">{retryable ? '图片暂不可用，点按重试' : '图片暂不可用'}</Text>
+      ) : <Image
         source={{ uri: shown, ...(headers ? { headers } : {}) }}
         resizeMode="contain"
         style={{ width: '100%', height }}
@@ -136,7 +144,7 @@ export function RemoteImage({ image }: { image: TranscriptImage }) {
           const source = event.nativeEvent.source;
           if (source?.width && source?.height) setNatural({ width: source.width, height: source.height });
         }}
-        onError={() => setFailed(true)}
+        onError={() => setFailedUri(shown)}
       />}
     </Pressable>
     {savable ? (saved ? (

@@ -40,3 +40,20 @@ test('known host origins survive the gap while the encrypted channel is down', (
   // 空档里仍能把主机 URL 认出来（下载会等加密通道，而不是退回明文）。
   assert.equal(session.isHostV1Url('https://dev.example.com/v1/e2e/blob', known), true);
 });
+
+test('channel subscribers are notified when the encrypted channel comes and goes', () => {
+  const channel = {
+    baseUrl: 'http://192.168.1.4:8790',
+    origins: ['http://192.168.1.4:8790'],
+    fetchBlob: async () => { throw new Error('not used'); },
+  };
+  let events = 0;
+  const unsubscribe = session.subscribeSecureChannel(() => { events += 1; });
+  session.setSecureChannel(channel);
+  session.setSecureChannel(channel);
+  session.setSecureChannel(null);
+  unsubscribe();
+  session.setSecureChannel(channel);
+  session.setSecureChannel(null);
+  assert.equal(events, 2);
+});

@@ -153,3 +153,34 @@ test('each session page includes the complete desktop catalog, including empty a
   assert.equal((await bridge.listSessions()).workspaces.length, 17);
   assert.equal(Object.hasOwn(await harness(undefined).bridge.listSessions(), 'workspaces'), false);
 });
+
+test('the session list can hide, include or show only archived rows, keeping project membership and pin flags', async () => {
+  const rows = [
+    { sessionId: 'live', updatedAt: 3 },
+    { sessionId: 'arch', updatedAt: 2 },
+    { sessionId: 'pin', updatedAt: 1 },
+  ];
+  const workspaces = [{ id: 'w1', title: '项目', path: 'D:/p', sessionIds: ['live', 'arch', 'pin'] }];
+  const ctx = {
+    get: (key) => key === 'workspaceRegistry'
+      ? { list: () => workspaces, archivedSessionIds: ['arch'], pinnedSessionIds: ['pin'] }
+      : undefined,
+  };
+  const bridge = new DshBridge(ctx, {});
+  bridge.controller = { list: async () => ({ items: rows }) };
+
+  const hide = await bridge.listSessions({ archived: 'hide' });
+  assert.deepEqual(hide.items.map((row) => row.sessionId), ['live', 'pin']);
+  assert.equal(hide.items.every((row) => row.archived === false), true);
+  assert.equal(hide.items.find((row) => row.sessionId === 'pin').pinned, true);
+
+  const include = await bridge.listSessions({ archived: 'include' });
+  assert.deepEqual(include.items.map((row) => row.sessionId), ['live', 'arch', 'pin']);
+  const archived = include.items.find((row) => row.sessionId === 'arch');
+  assert.equal(archived.archived, true);
+  assert.equal(archived.workspaceId, 'w1');
+  assert.equal(archived.workspaceTitle, '项目');
+
+  const only = await bridge.listSessions({ archived: 'only' });
+  assert.deepEqual(only.items.map((row) => row.sessionId), ['arch']);
+});

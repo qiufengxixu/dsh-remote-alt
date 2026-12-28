@@ -42,6 +42,13 @@ export interface SseConnectionOptions {
   onHttpStatus?: (status: number) => void;
   /** No-data watchdog. The server pings every 15s, so 45s is generous. */
   idleTimeoutMs?: number;
+  /**
+   * How long the opening request may wait for response headers. Without it a
+   * fetch to an address that is gone (a phone that just left Wi-Fi) can sit in
+   * the OS connect timeout for minutes before the store gets a close event to
+   * fail over on. 0 disables.
+   */
+  connectTimeoutMs?: number;
   minBackoffMs?: number;
   maxBackoffMs?: number;
   /** SSE error codes that must not be retried (protocol section 8). */
@@ -61,6 +68,7 @@ export interface SseConnectionOptions {
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 8_000;
 const DEFAULT_MIN_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_FATAL_CODES = ['unauthorized', 'protocol-unsupported'];
@@ -208,6 +216,27 @@ export class SseConnection {
   private async connectFetch(fetchImpl: typeof fetch): Promise<void> {
     const controller = new AbortController();
     this.fetchAbort = controller;
+    const connectTimeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    let connectTimer: unknown = null;
+    if (connectTimeoutMs > 0) {
+      connectTimer = this.setTimeoutFn(() => {
+        connectTimer = null;
+        if (this.stopped || this.fetchAbort !== controller) return;
+        // Abort the transport and report the drop ourselves: the fetch promise
+        // may never settle on its own when the address is black-holed.
+        try {
+          controller.abort();
+        } catch {
+          // Already aborted.
+        }
+        this.handleDrop(new Error('SSE connect timeout'));
+      }, connectTimeoutMs);
+    }
+    const clearConnectTimer = (): void => {
+      if (connectTimer === null) return;
+      this.clearTimeoutFn(connectTimer);
+      connectTimer = null;
+    };
     let response: Response;
     try {
       response = await fetchImpl(this.options.url, {
@@ -220,10 +249,12 @@ export class SseConnection {
         signal: controller.signal,
       });
     } catch (error) {
+      clearConnectTimer();
       if (this.stopped || this.fetchAbort !== controller) return;
       this.handleDrop(error instanceof Error ? error : new Error(String(error)));
       return;
     }
+    clearConnectTimer();
     if (this.stopped || this.fetchAbort !== controller) return;
     if (response.status === 401 || response.status === 403) {
       this.fatal = true;

@@ -104,6 +104,8 @@ export interface ClientEvents {
   close: { willReconnect: boolean; error?: string };
   /** SSE hello frame. */
   hello: HelloPayload;
+  /** Server heartbeat (every 15 s): proof the live stream still delivers. */
+  heartbeat: undefined;
   /** Server rejected the device token (HTTP 401 or SSE error unauthorized). */
   unauthorized: undefined;
   subscriptionClosed: SubscriptionClosedPayload;
@@ -173,9 +175,10 @@ export function isTransientFailure(error: unknown): boolean {
 }
 
 /**
- * Requests that can safely run twice: every GET, plus the two session POSTs
+ * Requests that can safely run twice: every GET, plus the session POSTs
  * whose duplicate is harmless (`open` replaces the subscription, `close` is
- * idempotent by protocol). Prompts, approvals, question answers, forks and
+ * idempotent by protocol; `archive` / `unarchive` are no-ops on the host when
+ * the state already matches). Prompts, approvals, question answers, forks and
  * renames are never retried.
  */
 export function isRetriableRequest(method: string, path: string, error: unknown): boolean {
@@ -184,7 +187,7 @@ export function isRetriableRequest(method: string, path: string, error: unknown)
   if (verb === 'GET') return true;
   if (verb !== 'POST') return false;
   const clean = path.split('?')[0] ?? path;
-  return /^\/v1\/sessions\/[^/]+\/(open|close)$/.test(clean);
+  return /^\/v1\/sessions\/[^/]+\/(open|close|archive|unarchive)$/.test(clean);
 }
 
 function delay(ms: number): Promise<void> {
@@ -961,10 +964,11 @@ export class RemoteClient {
   }
 
   /** GET /v1/sessions. */
-  listSessions(options: { limit?: number; cursor?: string } = {}): Promise<SessionListResponse> {
+  listSessions(options: { limit?: number; cursor?: string; archived?: 'hide' | 'include' | 'only' } = {}): Promise<SessionListResponse> {
     const query: string[] = [];
     if (options.limit !== undefined) query.push('limit=' + encodeURIComponent(String(options.limit)));
     if (options.cursor) query.push('cursor=' + encodeURIComponent(options.cursor));
+    if (options.archived && options.archived !== 'hide') query.push('archived=' + encodeURIComponent(options.archived));
     return this.request<SessionListResponse>('GET', '/v1/sessions' + (query.length ? '?' + query.join('&') : ''));
   }
 
@@ -973,7 +977,8 @@ export class RemoteClient {
     return this.request('POST', '/v1/sessions', options);
   }
 
-  forkSession(id: string, options: { atSeq: number; requestId: string }): Promise<{ sessionId: string }> {
+  /** Omit atSeq to fork at the latest completed turn (plugin 0.3.53+). */
+  forkSession(id: string, options: { atSeq?: number; requestId: string }): Promise<{ sessionId: string }> {
     return this.request('POST', '/v1/sessions/' + encodeURIComponent(id) + '/fork', options);
   }
   messageFeedback(id: string, body?: { messageId: string; rating: 'positive' | 'negative' | null; ifVersion: string | null }): Promise<{ items?: MessageFeedback[] } & Partial<MessageFeedback>> {
@@ -1064,6 +1069,21 @@ export class RemoteClient {
    */
   archive(id: string): Promise<{ archived: boolean }> {
     return this.request('POST', '/v1/sessions/' + encodeURIComponent(id) + '/archive', {});
+  }
+
+  /** POST /v1/sessions/:id/unarchive (plugin 0.3.53+). */
+  unarchive(id: string): Promise<{ archived: boolean; archivedSessionIds?: string[] }> {
+    return this.request('POST', '/v1/sessions/' + encodeURIComponent(id) + '/unarchive', {});
+  }
+
+  /** POST /v1/sessions/:id/pin or /unpin (plugin 0.3.53+). */
+  pin(id: string, pinned: boolean): Promise<{ pinned: boolean; pinnedSessionIds?: string[] }> {
+    return this.request('POST', '/v1/sessions/' + encodeURIComponent(id) + (pinned ? '/pin' : '/unpin'), {});
+  }
+
+  /** POST /v1/workspaces/:id/archive-all (plugin 0.3.53+). */
+  archiveAll(workspaceId: string): Promise<{ archived: boolean; newlyArchivedSessionIds?: string[] }> {
+    return this.request('POST', '/v1/workspaces/' + encodeURIComponent(workspaceId) + '/archive-all', {});
   }
 
   /** POST /v1/sessions/:id/model. */
@@ -1336,6 +1356,8 @@ export class RemoteClient {
         }
         return;
       case 'ping':
+        this.emit('heartbeat', undefined);
+        return;
       case 'connection.replaced':
       default:
         // Unknown events must be ignored (protocol section 7).

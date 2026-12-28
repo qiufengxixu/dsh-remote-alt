@@ -85,6 +85,8 @@ function UserImage({
   // 宽高比决定高度：竖图不再被 160dp 的固定框压成一小条。
   const [natural, setNatural] = useState<{ width: number; height: number }>();
   const [viewer, setViewer] = useState(false);
+  /** 点「图片暂不可用」重试：+1 让 useSecureImage 重新取一次。 */
+  const [retry, setRetry] = useState(0);
   const remote =
     image.attachmentId && baseUrl
       ? baseUrl.replace(/\/+$/, "") + "/v1/attachments/" + encodeURIComponent(image.attachmentId)
@@ -94,14 +96,20 @@ function UserImage({
     resolveImageUrl(image.url, baseUrl) ??
     remote ??
     undefined;
-  const shown = useSecureImage(uri);
+  const shown = useSecureImage(uri, retry);
   const authenticated = !!(uri && shown === uri && token && baseUrl && uri.startsWith(baseUrl.replace(/\/+$/, "") + "/"));
   const headers = authenticated ? { Authorization: "Bearer " + token } : undefined;
   if (!uri || !shown) {
     return (
-      <View className="h-24 w-24 items-center justify-center rounded-xl bg-on-primary/10">
-        <Text className="text-[11px] text-on-primary/70">图片暂不可用</Text>
-      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="图片暂不可用，点按重试"
+        disabled={!uri}
+        onPress={() => setRetry((value) => value + 1)}
+        className="h-24 w-24 items-center justify-center rounded-xl bg-on-primary/10"
+      >
+        <Text className="text-[11px] text-on-primary/70">{uri ? '图片暂不可用，点按重试' : '图片暂不可用'}</Text>
+      </Pressable>
     );
   }
   const ratio = natural && natural.width > 0 && natural.height > 0 ? natural.width / natural.height : 0;

@@ -117,18 +117,23 @@ export function startDownload(input: {
   name: string;
   path?: string;
   route?: DownloadRoute;
+  /** 具体线路名（樱花 frp / CF 隧道 / 局域网直连…），由 resolveDownloadRoute 给出。 */
+  routeLabel?: string;
   onCancel?: () => void;
 }): number {
   sequence += 1;
   const id = sequence;
   samples = [];
   speed = undefined;
+  shownSpeed = undefined;
+  speedShownAt = 0;
   active = {
     id,
     name: input.name,
     fraction: 0,
     ...(input.path ? { path: input.path } : {}),
     ...(input.route ? { route: input.route } : {}),
+    ...(input.routeLabel ? { routeLabel: input.routeLabel } : {}),
   };
   cancel = input.onCancel ? { id, abort: input.onCancel } : null;
   emit();
@@ -159,8 +164,12 @@ export function updateDownloadProgress(
   let nextSpeed = speed;
   if (bytes !== undefined && Number.isFinite(bytes.written) && bytes.written >= 0) {
     samples.push({ at: now, bytes: bytes.written });
-    // Two readings are always kept so a slow callback rate still measures.
-    while (samples.length > 2 && now - samples[0].at > SPEED_WINDOW_MS) samples.shift();
+    // 至少保留一条「早于 1 秒」的样本作为窗口起点，否则慢链路上每 400–900 ms
+    // 才来一个 512 KB 分片时，刚凑到 3 条样本就被裁回 2 条（跨度永远 < 1 秒），
+    // 速率显示会一直停在「最近两帧的瞬时速度」上，随分片到达不停跳动
+    // （用户 2026-12-28：樱花 frp 下载显示速度经常掉速）。现在至少留 1 秒跨度：
+    // 丢弃最旧样本的前提是倒数第二条样本也已经满 1 秒。
+    while (samples.length > 2 && now - samples[1].at >= SPEED_WINDOW_MS) samples.shift();
     const measured = measureSpeed(samples);
     if (measured !== undefined) {
       // In the first second the reading is already an instant one, so smoothing

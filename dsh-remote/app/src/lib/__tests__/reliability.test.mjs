@@ -119,6 +119,25 @@ test('SSE can consume a streaming fetch body without accumulating text', async (
   connection.close();
 });
 
+test('an SSE connection that never gets response headers times out instead of hanging', async () => {
+  let errors = 0;
+  let closed = 0;
+  const connection = new SseConnection({
+    url: 'http://192.168.1.4:8790/v1/events',
+    onMessage() {},
+    onError: () => { errors += 1; },
+    onClose: () => { closed += 1; },
+    fetchImpl: () => new Promise(() => undefined),
+    connectTimeoutMs: 20,
+    minBackoffMs: 10_000,
+  });
+  connection.open();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(errors >= 1, 'the transport error is reported');
+  assert.ok(closed >= 1, 'the store gets a close event to fail over on');
+  connection.close();
+});
+
 const stalled = () => ({ ok: true, status: 200, text: () => new Promise(() => {}) });
 const json = (value) => ({ ok: true, status: 200, text: async () => JSON.stringify(value) });
 

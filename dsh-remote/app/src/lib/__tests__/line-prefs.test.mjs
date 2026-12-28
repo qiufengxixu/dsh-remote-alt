@@ -76,6 +76,58 @@ test('labels and predicates answer what the settings card shows', () => {
   assert.equal(prefs.lineKindOfOrigin('public'), 'public');
 });
 
+test('the line-order sheet only lists line kinds this host actually has', () => {
+  const { prefs } = setup();
+  // 这台电脑只有局域网 + 一个公网入口（樱花 frp），没有 Tailscale：
+  // 图上那三种不该出现第三种。
+  assert.deepEqual(
+    prefs.linePrefsRows({ order: ['lan', 'public', 'tailscale'] }, ['lan', 'public']),
+    [{ kind: 'lan', on: true }, { kind: 'public', on: true }],
+  );
+  // 以后开了 Tailscale，它自动出现在列表里（沿用保存的启用状态，排在公网后面）。
+  assert.deepEqual(
+    prefs.linePrefsRows({ order: ['lan', 'public', 'tailscale'] }, ['lan', 'public', 'tailscale']),
+    [
+      { kind: 'lan', on: true },
+      { kind: 'public', on: true },
+      { kind: 'tailscale', on: true },
+    ],
+  );
+  // 之前关掉的线路，地址出现时自动出现但保持未勾选。
+  assert.deepEqual(
+    prefs.linePrefsRows({ order: ['lan'] }, ['lan', 'tailscale']),
+    [{ kind: 'lan', on: true }, { kind: 'tailscale', on: false }],
+  );
+});
+
+test('saving from the filtered sheet keeps hidden line kinds in the saved preference', () => {
+  const { prefs } = setup();
+  // 只有两条可用时把 公网 挪到前面：隐藏的 Tailscale 仍在启用顺序里。
+  assert.deepEqual(
+    prefs.mergeLinePrefsSelection(
+      { order: ['lan', 'public', 'tailscale'] },
+      ['public', 'lan'],
+      ['lan', 'public'],
+    ),
+    { order: ['public', 'lan', 'tailscale'] },
+  );
+  // 取消了可见线路也照常从顺序中去掉；没出现过的类别不会被凭空加进来。
+  assert.deepEqual(
+    prefs.mergeLinePrefsSelection({ order: ['lan', 'public'] }, ['public'], ['lan', 'public']),
+    { order: ['public'] },
+  );
+});
+
+test('available line kinds come from the actual addresses', () => {
+  const { prefs } = setup();
+  assert.deepEqual(
+    prefs.lineKindsOfOrigins([LAN, PUB, '', null, 123], classifyOrigin),
+    ['lan', 'public'],
+  );
+  assert.deepEqual(prefs.lineKindsOfOrigins([LAN, TS, PUB], classifyOrigin), ['lan', 'tailscale', 'public']);
+  assert.deepEqual(prefs.lineKindsOfOrigins([], classifyOrigin), []);
+});
+
 /* ---------------------------------------------------------------- 选路 */
 
 test('the default order tries LAN first and stops there', async () => {

@@ -88,6 +88,63 @@ export function isSingleLine(prefs: LinePrefs | null | undefined): boolean {
   return (prefs?.order.length ?? 0) === 1;
 }
 
+/** 「线路顺序」弹层里的一行。 */
+export interface LinePrefsRow {
+  kind: LineKind;
+  on: boolean;
+}
+
+function allowedKinds(available?: readonly LineKind[]): LineKind[] {
+  if (available === undefined || available.length === 0) return [...LINE_KINDS];
+  return LINE_KINDS.filter((kind) => available.includes(kind));
+}
+
+/**
+ * 弹层的行：只列这台电脑**实际有地址**的线路类别（局域网 / 公网入口 / Tailscale），
+ * 不把根本没配置的 Tailscale 也画出来（用户 2026-12-28：明明只有两条连接方式，
+ * 自定义里却有三种）。顺序按保存的偏好，未启用的排在后面。
+ */
+export function linePrefsRows(prefs: LinePrefs, available?: readonly LineKind[]): LinePrefsRow[] {
+  const order = normalizeLinePrefs(prefs).order;
+  const allowed = allowedKinds(available);
+  return [
+    ...order.filter((kind) => allowed.includes(kind)).map((kind) => ({ kind, on: true })),
+    ...allowed.filter((kind) => !order.includes(kind)).map((kind) => ({ kind, on: false })),
+  ];
+}
+
+/**
+ * 把弹层里的改动合回偏好。
+ *
+ * 当前没有地址、因此没显示的那一类（比如往后才开的 Tailscale）如果本来就在
+ * 启用顺序里，保存时要保留下来（排在可见线路后面），等它出现时会自动重新出现。
+ */
+export function mergeLinePrefsSelection(
+  prefs: LinePrefs,
+  enabled: readonly LineKind[],
+  available?: readonly LineKind[],
+): LinePrefs {
+  const order = normalizeLinePrefs(prefs).order;
+  const allowed = allowedKinds(available);
+  const visible = enabled.filter((kind, index, all) => allowed.includes(kind) && all.indexOf(kind) === index);
+  const hidden = order.filter((kind) => !allowed.includes(kind));
+  return normalizeLinePrefs({ order: [...visible, ...hidden] });
+}
+
+/** 已知地址里实际存在哪些线路类别（用调用方给的分类函数，保持本模块无运行时依赖）。 */
+export function lineKindsOfOrigins(
+  origins: readonly (string | null | undefined)[],
+  classify: (url: string) => OriginKind,
+): LineKind[] {
+  const found = new Set<LineKind>();
+  for (const raw of origins) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (value.length === 0) continue;
+    found.add(lineKindOfOrigin(classify(value)));
+  }
+  return LINE_KINDS.filter((kind) => found.has(kind));
+}
+
 /* ------------------------------------------------------------------ 存储 */
 
 /** 永久保存的偏好；没有（或坏了）返回 null，调用方用默认值。 */

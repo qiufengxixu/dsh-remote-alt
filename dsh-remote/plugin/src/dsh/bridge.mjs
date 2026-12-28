@@ -32,6 +32,13 @@ function safe(fn, fallback) {
   try { return fn(); } catch { return fallback; }
 }
 
+/** Message + stable code of a thrown host error (DSH RemoteError carries both). */
+function errorText(error) {
+  const message = error && typeof error.message === 'string' ? error.message : String(error);
+  const code = error && typeof error.code === 'string' ? error.code : '';
+  return code.length > 0 ? message + ' ' + code : message;
+}
+
 function freshSignal() {
   return new AbortController().signal;
 }
@@ -455,6 +462,7 @@ export class DshBridge {
   hostInfo() {
     const detectedName = safe(() => hostname(), '');
     const cwd = safe(() => process.cwd(), '');
+    const archiveService = this.workspaceArchiveService();
     return {
       hostId: undefined,
       name: detectedName.length > 0 ? detectedName : 'dsh-host',
@@ -468,7 +476,10 @@ export class DshBridge {
         problemQuestions: this.questionService !== undefined,
         models: true,
         commands: this.ctx.get('commands') !== undefined,
-        archiveSessions: this.workspaceArchiveService() !== undefined,
+        archiveSessions: archiveService !== undefined,
+        pinSessions: typeof archiveService?.pinSession === 'function',
+        sessionManage: typeof archiveService?.unarchiveSession === 'function'
+          && typeof archiveService?.archiveAllSessions === 'function',
         messageFork: true,
         messageFeedback: Boolean(this.ctx.get('messageFeedback')),
         images: true,
@@ -491,6 +502,13 @@ export class DshBridge {
     return new Set(Array.isArray(ids) ? ids.map(String) : []);
   }
 
+  /** Session ids pinned on the desktop (most recently pinned first). */
+  pinnedSessionIds() {
+    const registry = this.ctx.get('workspaceRegistry');
+    const ids = safe(() => registry && registry.pinnedSessionIds, undefined);
+    return new Set(Array.isArray(ids) ? ids.map(String) : []);
+  }
+
   /**
    * The service that owns the archive set, or undefined on a host without one.
    *
@@ -506,19 +524,23 @@ export class DshBridge {
     return undefined;
   }
 
-  listWorkspaces() {
+  listWorkspaces(includeArchived = false) {
     const registry = this.ctx.get('workspaceRegistry');
     if (!registry || typeof registry.list !== 'function') return undefined;
     const archived = this.archivedSessionIds();
     // Snapshot membership once: entity getters can consult persisted headers.
     return registry.list().map((workspace) => ({
       id: workspace.id, title: workspace.title, path: workspace.path,
-      sessionIds: [...workspace.sessionIds].filter((id) => !archived.has(String(id)))
+      sessionIds: includeArchived
+        ? [...workspace.sessionIds]
+        : [...workspace.sessionIds].filter((id) => !archived.has(String(id)))
     }));
   }
 
-  mapRow(row, workspaces = this.listWorkspaces()) {
+  mapRow(row, workspaces = this.listWorkspaces(), archived = this.archivedSessionIds(), pinned = this.pinnedSessionIds()) {
     const mapped = mapSessionRow(row);
+    mapped.archived = archived.has(String(row.sessionId));
+    mapped.pinned = pinned.has(String(row.sessionId));
     // An explicit null means the desktop knows this session is ungrouped.
     // Omitted fields retain compatibility with older hosts without Workspaces.
     if (workspaces) {
@@ -532,9 +554,20 @@ export class DshBridge {
 
   async listSessions(request) {
     const query = request || {};
+    const archivedMode = query.archived === 'include' || query.archived === 'only' ? query.archived : 'hide';
     const result = await this.controller.list({}, freshSignal());
-    const workspaces = this.listWorkspaces();
     const archived = this.archivedSessionIds();
+    const pinned = this.pinnedSessionIds();
+    // Membership lookup must include archived rows: the desktop keeps an
+    // archived conversation under its project (greyed) until it is restored.
+    // One registry read serves both the mapping and the visible catalog.
+    const membership = this.listWorkspaces(true);
+    const workspaces = membership === undefined
+      ? undefined
+      : membership.map((workspace) => ({
+          ...workspace,
+          sessionIds: workspace.sessionIds.filter((id) => !archived.has(String(id)))
+        }));
     const rows = Array.isArray(result && result.items) ? result.items : [];
     // The desktop hides archived conversations; the phone list must match it.
     // Subagent rows stay: the app needs them for the "子智能体" view.
@@ -543,9 +576,14 @@ export class DshBridge {
     // conversation; keeping them for a day piled 未命名对话 into 未分组 on every
     // restart. The phone never lists a blank row, the app navigates by id anyway.
     const items = rows
-      .filter((row) => !archived.has(String(row.sessionId)))
+      .filter((row) => {
+        const isArchived = archived.has(String(row.sessionId));
+        if (archivedMode === 'only') return isArchived;
+        if (archivedMode === 'include') return true;
+        return !isArchived;
+      })
       .filter((row) => row.blank !== true)
-      .map((row) => this.mapRow(row, workspaces));
+      .map((row) => this.mapRow(row, membership, archived, pinned));
     const limit = Number.isInteger(query.limit) && query.limit > 0 ? Math.min(query.limit, 100) : 50;
     const cursor = query.cursor ?? '0';
     if (typeof cursor !== 'string' || !/^\d+$/.test(cursor) || !Number.isSafeInteger(Number(cursor))) {
@@ -555,6 +593,8 @@ export class DshBridge {
     return {
       items: items.slice(offset, offset + limit),
       nextCursor: offset + limit < items.length ? String(offset + limit) : null,
+      // 全量归档集合：手机端自动下载要跳过它们，不能只看当前视图的行。
+      archivedSessionIds: [...archived],
       ...(workspaces ? { workspaces: workspaces.map(({ id, title, path }) => ({ id, title, path })) } : {})
     };
   }
@@ -1100,7 +1140,7 @@ export class DshBridge {
     try {
       result = await service.archiveSession({ sessionId });
     } catch (error) {
-      const message = String((error && error.message) || error);
+      const message = errorText(error);
       if (message.includes('session-active')) throw bridgeError('session-unavailable', '这个对话还在运行，先停止它再归档。');
       if (message.includes('not-found') || message.includes('unknown session')) throw bridgeError('session-not-found', 'DSH 里找不到这个对话：' + sessionId);
       throw error;
@@ -1108,6 +1148,80 @@ export class DshBridge {
     return {
       archived: true,
       archivedSessionIds: Array.isArray(result && result.archivedSessionIds) ? result.archivedSessionIds.map(String) : []
+    };
+  }
+
+  /** Restore one archived conversation to its project (desktop: 取消归档). */
+  async unarchiveSession(sessionId) {
+    const service = this.workspaceArchiveService();
+    if (service === undefined || typeof service.unarchiveSession !== 'function') {
+      throw bridgeError('feature-unavailable', '当前 DSH 没有提供取消归档接口。');
+    }
+    let result;
+    try {
+      result = await service.unarchiveSession({ sessionId });
+    } catch (error) {
+      const message = errorText(error);
+      if (message.includes('not-found') || message.includes('unknown session')) {
+        throw bridgeError('session-not-found', 'DSH 里找不到这个对话：' + sessionId);
+      }
+      throw error;
+    }
+    return {
+      archived: false,
+      archivedSessionIds: Array.isArray(result && result.archivedSessionIds) ? result.archivedSessionIds.map(String) : []
+    };
+  }
+
+  /** Pin or unpin one conversation on the desktop grouping surfaces. */
+  async pinSession(sessionId, pinned) {
+    const service = this.workspaceArchiveService();
+    if (service === undefined || typeof service.pinSession !== 'function' || typeof service.unpinSession !== 'function') {
+      throw bridgeError('feature-unavailable', '当前 DSH 没有提供置顶接口。');
+    }
+    let result;
+    try {
+      result = pinned ? await service.pinSession({ sessionId }) : await service.unpinSession({ sessionId });
+    } catch (error) {
+      const message = errorText(error);
+      if (message.includes('archived')) {
+        throw bridgeError('session-unavailable', '已归档的对话不能置顶，先取消归档。');
+      }
+      if (message.includes('not-found') || message.includes('unknown session')) {
+        throw bridgeError('session-not-found', 'DSH 里找不到这个对话：' + sessionId);
+      }
+      throw error;
+    }
+    return {
+      pinned: pinned === true,
+      pinnedSessionIds: Array.isArray(result && result.pinnedSessionIds) ? result.pinnedSessionIds.map(String) : []
+    };
+  }
+
+  /** Archive every unarchived conversation of one project (desktop: 归档所有会话). */
+  async archiveAllSessions(workspaceId) {
+    const service = this.workspaceArchiveService();
+    if (service === undefined || typeof service.archiveAllSessions !== 'function') {
+      throw bridgeError('feature-unavailable', '当前 DSH 没有提供归档所有会话接口。');
+    }
+    let result;
+    try {
+      result = await service.archiveAllSessions({ workspaceId });
+    } catch (error) {
+      const message = errorText(error);
+      if (message.includes('sessions-active')) {
+        throw bridgeError('session-unavailable', '项目里还有对话在运行，先停止再归档。');
+      }
+      if (message.includes('not-found')) {
+        throw bridgeError('session-not-found', 'DSH 里找不到这个项目：' + workspaceId);
+      }
+      throw error;
+    }
+    return {
+      archived: true,
+      archivedSessionIds: Array.isArray(result && result.archivedSessionIds) ? result.archivedSessionIds.map(String) : [],
+      newlyArchivedSessionIds: Array.isArray(result && result.newlyArchivedSessionIds)
+        ? result.newlyArchivedSessionIds.map(String) : []
     };
   }
 

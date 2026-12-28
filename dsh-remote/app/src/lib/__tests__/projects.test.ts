@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupSessionProjects, isSubagentSession, projectCanCreate, projectCreateTarget, readAllSessions, readSessionCatalog, sessionSubagents } from '../projects.ts';
+import { flattenSessionProjects, groupSessionProjects, isSubagentSession, projectCanCreate, projectCreateTarget, readAllSessions, readSessionCatalog, sessionSubagents, treeSessionProjects } from '../projects.ts';
 import type { SessionRow } from '../types.ts';
 
 test('groups main conversations by directory, normalizing Windows paths only', () => {
@@ -139,4 +139,36 @@ test('the pseudo project only offers new-chat when there is no real project to f
   assert.equal(projectCanCreate({}, false), true);
   // 真实项目在只有它一个时也照常能建。
   assert.equal(projectCanCreate({ workspaceId: 'w1' }, false), true);
+});
+
+test('pinned conversations sort ahead of newer unpinned ones inside a project', () => {
+  const groups = groupSessionProjects([
+    { sessionId: 'new', cwd: 'D:/demo', updatedAt: 100 },
+    { sessionId: 'pinned', cwd: 'D:/demo', updatedAt: 1, pinned: true },
+    { sessionId: 'old', cwd: 'D:/demo', updatedAt: 50 },
+  ]);
+  assert.deepEqual(groups[0].sessions.map((row) => row.sessionId), ['pinned', 'new', 'old']);
+});
+
+test('tree grouping nests a workspace under the nearest registered ancestor path', () => {
+  const projects = [
+    { id: 'a', name: 'A', cwd: 'D:/AI项目', sessions: [] },
+    { id: 'b', name: 'B', cwd: 'D:/AI项目/DSH-APK', sessions: [] },
+    { id: 'c', name: 'C', cwd: 'D:/AI项目/DSH-APK/sub', sessions: [] },
+    { id: 'd', name: 'D', cwd: 'D:/other', sessions: [] },
+    { id: '', name: '未分组', sessions: [] },
+  ];
+  assert.deepEqual(
+    treeSessionProjects(projects).map((entry) => [entry.project.id, entry.depth]),
+    [['a', 0], ['b', 1], ['c', 2], ['d', 0], ['', 0]],
+  );
+});
+
+test('single-list grouping merges every project and keeps pinned first', () => {
+  const groups = groupSessionProjects([
+    { sessionId: 'a', cwd: 'D:/a', updatedAt: 1, pinned: true },
+    { sessionId: 'b', cwd: 'D:/b', updatedAt: 9 },
+    { sessionId: 'c', cwd: 'D:/a', updatedAt: 5 },
+  ]);
+  assert.deepEqual(flattenSessionProjects(groups).map((row) => row.sessionId), ['a', 'b', 'c']);
 });

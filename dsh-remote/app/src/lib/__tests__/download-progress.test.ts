@@ -166,3 +166,28 @@ test('a save without byte counters still moves the bar', () => {
   assert.equal(getActiveDownload()?.bytesPerSecond, undefined);
   finishDownload(id);
 });
+
+test('the progress card keeps the specific route name (樱花 frp)', () => {
+  const id = startDownload({ name: 'a.apk', route: 'public', routeLabel: '樱花 frp' });
+  assert.equal(getActiveDownload()?.route, 'public');
+  assert.equal(getActiveDownload()?.routeLabel, '樱花 frp');
+  updateDownloadProgress(id, 0.4, { written: 4_000, total: 10_000 }, 1_000);
+  assert.equal(getActiveDownload()?.routeLabel, '樱花 frp', 'progress updates keep the label');
+  finishDownload(id);
+});
+
+test('a slow, uneven frame cadence still averages over a full second', () => {
+  const id = startDownload({ name: 'a.apk' });
+  // 512 KB frames arrive every 400–500 ms (a ~1 MB/s tunnel). After a short
+  // burst the old trimming dropped the oldest sample before the span reached
+  // 1 s and reported the last pair's instantaneous rate (3.8 MB/s) instead of
+  // the window average. The window must keep at least one full second.
+  updateDownloadProgress(id, 0.0, { written: 0, total: 8_000_000 }, 1_000);
+  updateDownloadProgress(id, 0.1, { written: 512_000, total: 8_000_000 }, 1_400);
+  updateDownloadProgress(id, 0.2, { written: 1_024_000, total: 8_000_000 }, 1_900);
+  updateDownloadProgress(id, 0.3, { written: 2_560_000, total: 8_000_000 }, 2_300);
+  const rate = getActiveDownload()?.bytesPerSecond ?? 0;
+  assert.ok(rate > 0 && rate < 2_500_000, 'the readout is the smoothed window average, got ' + rate);
+  assert.ok(rate > 900_000, 'a burst does not collapse the readout, got ' + rate);
+  finishDownload(id);
+});

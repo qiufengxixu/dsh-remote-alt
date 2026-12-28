@@ -17,6 +17,7 @@ import Animated, {
 import { scheduleOnRN } from "react-native-worklets";
 import { useResolveClassNames } from "uniwind";
 import { useReducedMotionPreference } from "../../hooks/use-reduced-motion";
+import { useAppearance } from "../../lib/appearance-store";
 import {
   AlertGlyph,
   CheckGlyph,
@@ -305,6 +306,9 @@ export function ToolApproval({
 }: ToolApprovalProps) {
   const reducedMotion = useReducedMotionPreference();
   const reduce = reducedMotion || disableAnimation;
+  const wallpaper = useAppearance((state) => state.wallpaper);
+  const backgroundEnabled = useAppearance((state) => state.backgroundEnabled);
+  const softButtons = backgroundEnabled && wallpaper !== undefined;
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
   const open = controlledOpen ?? internalOpen;
   const pending = status === "pending";
@@ -356,15 +360,23 @@ export function ToolApproval({
     <ShieldGlyph size={14} color={tone} />
   );
 
-  const allowClass = high ? "bg-destructive" : "bg-primary";
-  const allowText = high ? "text-background" : "text-on-primary";
+  // 有壁纸时主操作按钮跟着变成描边 + 染色的 tonal 样式，不再是一块实心纯色。
+  const allowClass = softButtons
+    ? (high ? "border border-destructive/30 bg-destructive/15" : "border border-primary/25 bg-primary/20")
+    : (high ? "bg-destructive" : "bg-primary");
+  const allowText = softButtons
+    ? (high ? "text-destructive" : "text-primary")
+    : (high ? "text-background" : "text-on-primary");
+  const allowFill = softButtons
+    ? (high ? "bg-destructive/25" : "bg-primary/25")
+    : "bg-background/25";
   const allow =
     confirmBy === "hold" ? (
       <HoldButton
         label="Allow once"
         className={allowClass}
         textClassName={allowText}
-        fillClassName="bg-background/25"
+        fillClassName={allowFill}
         duration={hold}
         reduce={reduce}
         onConfirm={onApprove}

@@ -182,6 +182,24 @@ test('resolveDownloadRoute survives a probe that throws', async () => {  const u
   assert.deepEqual(await resolveDownloadRoute(url, BASE, ALT, broken), { url, route: 'tailscale', label: 'Tailscale' });
 });
 
+test('a download over the Sakura frp entry is labelled 樱花 frp, never 公网', async () => {
+  const frp = 'https://dev.u81814.nyat.app:29191';
+  const url = frp + '/v1/sessions/s1/file?format=bytes&path=a.bin';
+  const probe = createAltProbe({ fetch: async () => ({ ok: true }) });
+  assert.deepEqual(await resolveDownloadRoute(url, frp, undefined, probe), {
+    url,
+    route: 'public',
+    label: '樱花 frp',
+  });
+  // On mobile data the LAN probe fails, so the frp origin is used and named.
+  const unreachable = createAltProbe({ fetch: async () => ({ ok: false, status: 502 }) });
+  assert.deepEqual(await resolveDownloadRoute(url, frp, 'http://192.168.10.40:8790', unreachable), {
+    url,
+    route: 'public',
+    label: '樱花 frp',
+  });
+});
+
 test('the progress pill uses a short name that leaves room for the file name', () => {
   assert.equal(shortRouteLabel('lan'), '局域网', '设置页仍是「局域网直连」，卡片里省两个字');
   assert.equal(shortRouteLabel('tailscale'), 'Tailscale');

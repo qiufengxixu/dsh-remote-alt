@@ -13,7 +13,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { getActiveHostKey, hostScopedKey, sanitizeHostScope } from './host-scope';
-import type { HostInfo, SessionRow, WorkspaceRow } from './types';
+import type { DesktopView, HostInfo, SessionRow, WorkspaceRow } from './types';
 
 /** 旧版所有电脑共用一份：只用于一次性迁移。 */
 const LEGACY_KEY = 'dshremote_offline_v1';
@@ -35,6 +35,8 @@ export interface OfflineSnapshot {
   host?: HostInfo;
   sessions: SessionRow[];
   workspaces?: WorkspaceRow[];
+  /** 电脑端排序偏好：离线打开时列表顺序也和电脑端一致。 */
+  desktopView?: DesktopView;
 }
 
 /** Overwrites the snapshot after a successful refresh. Never throws. */
@@ -43,6 +45,7 @@ export async function saveOfflineSnapshot(
     host?: HostInfo;
     sessions: SessionRow[];
     workspaces?: WorkspaceRow[];
+    desktopView?: DesktopView;
   },
   hostKey?: string,
 ): Promise<void> {
@@ -54,6 +57,7 @@ export async function saveOfflineSnapshot(
       ...(input.host === undefined ? {} : { host: input.host }),
       sessions: input.sessions.slice(0, MAX_ROWS),
       ...(input.workspaces === undefined ? {} : { workspaces: input.workspaces }),
+      ...(input.desktopView === undefined ? {} : { desktopView: input.desktopView }),
     };
     await AsyncStorage.setItem(hostScopedKey(KEY_PREFIX, scope), JSON.stringify(payload));
   } catch {
@@ -98,6 +102,7 @@ export async function loadOfflineSnapshot(hostKey?: string): Promise<OfflineSnap
       ...(parsed.host === undefined ? {} : { host: parsed.host }),
       sessions,
       ...(parsed.workspaces === undefined ? {} : { workspaces: parsed.workspaces }),
+      ...(parsed.desktopView !== null && typeof parsed.desktopView === 'object' ? { desktopView: parsed.desktopView } : {}),
     };
   } catch {
     return null;

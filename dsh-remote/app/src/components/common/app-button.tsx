@@ -2,6 +2,8 @@ import { ActivityIndicator } from 'react-native';
 import { useResolveClassNames } from 'uniwind';
 
 import { Button, type ButtonSize, type ButtonVariant } from '../button';
+import { effectiveButtonVariant } from '../button/button.styles';
+import { useAppearance } from '../../lib/appearance-store';
 import type { IconSource } from '../../primitives/render-icon';
 
 /**
@@ -31,11 +33,20 @@ export function AppButton({
   className?: string;
   accessibilityLabel?: string;
 }) {
-  const { color } = useResolveClassNames(variant === 'primary' ? 'text-on-primary' : 'text-foreground');
+  const wallpaper = useAppearance((state) => state.wallpaper);
+  const backgroundEnabled = useAppearance((state) => state.backgroundEnabled);
+  const resolvedVariant = effectiveButtonVariant(variant, backgroundEnabled && wallpaper !== undefined);
+  const { color } = useResolveClassNames(
+    resolvedVariant === 'primary'
+      ? 'text-on-primary'
+      : resolvedVariant === 'tonal'
+        ? 'text-primary'
+        : 'text-foreground',
+  );
   const indicator = <ActivityIndicator size="small" color={typeof color === 'string' ? color : undefined} />;
   return (
     <Button
-      variant={variant}
+      variant={resolvedVariant}
       size={size}
       disabled={disabled || loading}
       onPress={onPress}

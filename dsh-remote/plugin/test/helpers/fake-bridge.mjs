@@ -94,6 +94,10 @@ export class FakeBridge {
     this.cancelCalls = [];
     this.renameCalls = [];
     this.archiveCalls = [];
+    this.unarchiveCalls = [];
+    this.pinCalls = [];
+    this.archiveAllCalls = [];
+    this.pinnedOrder = [];
     this.modelCalls = [];
     this.createCalls = [];
     this.answerCalls = [];
@@ -124,7 +128,16 @@ export class FakeBridge {
   async listSessions(request) {
     this.listRequests.push(request ?? {});
     const limit = Number.isInteger(request?.limit) ? request.limit : 50;
-    return { items: this.sessions.slice(0, limit), nextCursor: null };
+    return {
+      items: this.sessions.slice(0, limit),
+      nextCursor: null,
+      archivedSessionIds: this.sessions.filter((session) => session.archived === true).map((session) => session.sessionId)
+    };
+  }
+
+  /** Session ids pinned on the desktop, in pin order (newest pin first). */
+  pinnedSessionIds() {
+    return new Set(this.pinnedOrder);
   }
 
   async getSession(sessionId) {
@@ -242,6 +255,21 @@ export class FakeBridge {
     }
     this.archiveCalls.push(sessionId);
     return { archived: true, archivedSessionIds: [sessionId] };
+  }
+
+  async unarchiveSession(sessionId) {
+    this.unarchiveCalls.push(sessionId);
+    return { archived: false, archivedSessionIds: [] };
+  }
+
+  async pinSession(sessionId, pinned) {
+    this.pinCalls.push({ sessionId, pinned });
+    return { pinned, pinnedSessionIds: pinned ? [sessionId] : [] };
+  }
+
+  async archiveAllSessions(workspaceId) {
+    this.archiveAllCalls.push(workspaceId);
+    return { archived: true, archivedSessionIds: [], newlyArchivedSessionIds: ['session-1'] };
   }
 
   async selectModel(sessionId, selection) {

@@ -103,3 +103,86 @@ test("the client registers the global pairing-approval overlay", () => {
   assert.equal(overlay.options.id, "remote-pairing");
   assert.equal(overlay.component, entry.PairingApprovalModal);
 });
+
+test("the desktop client posts its workspace view to the host route", async () => {
+  let entry;
+  const calls = [];
+  const storage = new Map([[
+    "dsh.workspace.view.v5",
+    JSON.stringify({
+      orderBy: "manual",
+      sessionOrderByAccount: { w1: ["a", "b"] }
+    })
+  ]]);
+  const React = {
+    createElement: () => null,
+    useState: () => [null, () => {}],
+    useEffect: () => {},
+    useRef: () => ({ current: 0 })
+  };
+  vm.runInNewContext(source, {
+    window: {
+      __ModuleLoader__: { load(definition) { entry = definition.factory(() => React); } },
+      btoa: () => "",
+      location: { protocol: "dsh-app:" },
+      localStorage: { getItem: (key) => storage.get(key) ?? null },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true };
+    }
+  });
+  entry.apply({
+    effect(callback) { callback(); },
+    slots: {
+      inject(name, callback) { callback(); },
+      register() { return () => {}; }
+    }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const posted = calls.find((call) => call.url === "/dsh-remote/view");
+  assert.ok(posted, "the view is posted");
+  assert.equal(posted.init.method, "POST");
+  assert.equal(posted.init.headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(posted.init.body), {
+    orderBy: "manual",
+    sessionOrderByAccount: { w1: ["a", "b"] }
+  });
+});
+
+test("a browser DSH page does not overwrite the desktop app's view", async () => {
+  let entry;
+  const calls = [];
+  const React = {
+    createElement: () => null,
+    useState: () => [null, () => {}],
+    useEffect: () => {},
+    useRef: () => ({ current: 0 })
+  };
+  vm.runInNewContext(source, {
+    window: {
+      __ModuleLoader__: { load(definition) { entry = definition.factory(() => React); } },
+      btoa: () => "",
+      location: { protocol: "http:" },
+      localStorage: { getItem: () => JSON.stringify({ orderBy: "manual", sessionOrderByAccount: {} }) },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    fetch: async (url) => { calls.push(url); return { ok: true }; }
+  });
+  entry.apply({
+    effect(callback) { callback(); },
+    slots: {
+      inject(name, callback) { callback(); },
+      register() { return () => {}; }
+    }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.includes("/dsh-remote/view"), false);
+});

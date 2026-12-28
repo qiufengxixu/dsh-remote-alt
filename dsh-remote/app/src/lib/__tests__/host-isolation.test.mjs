@@ -118,6 +118,37 @@ test('archive follow settings, limits and files are separate per computer', asyn
     '删 h1 的档案不能动到 h2');
 });
 
+test('the session archive view is stored separately per computer and defaults to hidden', async () => {
+  const storage = fakeStorage();
+  const load = sourceLoader({
+    '@react-native-async-storage/async-storage': storage.module,
+  });
+  const view = load('session-view');
+  assert.equal(view.normalizeSessionView('bogus'), 'hide');
+  assert.equal(await view.loadSessionView('h1'), 'hide');
+  await view.saveSessionView('include', 'h1');
+  assert.equal(view.sessionViewOf('h1'), 'include');
+  assert.equal(view.sessionViewOf('h2'), 'hide', 'h2 没设过，不能被 h1 带着走');
+  assert.equal(await view.loadSessionView('h2'), 'hide');
+  await view.saveSessionView('only', 'h2');
+  assert.equal(view.sessionViewOf('h2'), 'only');
+  assert.equal(view.sessionViewOf('h1'), 'include');
+  assert.equal(storage.store.get('dshremote_session_view_v1:h1'), 'include');
+  assert.equal(storage.store.get('dshremote_session_view_v1:h2'), 'only');
+  await view.migrateSessionViewHostScope('h2', 'h3');
+  assert.equal(await view.loadSessionView('h3'), 'only');
+  assert.equal(view.sessionViewOf('h3'), 'only');
+
+  assert.equal(view.normalizeSessionGrouping('bogus'), 'workspace');
+  await view.saveSessionGrouping('flat', 'h1');
+  assert.equal(view.sessionGroupingOf('h1'), 'flat');
+  assert.equal(view.sessionGroupingOf('h2'), 'workspace', 'h2 的分组方式不能被 h1 带着走');
+  assert.equal(await view.loadSessionGrouping('h2'), 'workspace');
+  await view.saveSessionGrouping('tree', 'h2');
+  assert.equal(view.sessionGroupingOf('h2'), 'tree');
+  assert.equal(view.sessionGroupingOf('h1'), 'flat');
+});
+
 test('download history is separate per computer and 已下载 does not leak across', async () => {
   const storage = fakeStorage();
   const fs = fakeFileSystem();

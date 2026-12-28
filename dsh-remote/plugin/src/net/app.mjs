@@ -19,6 +19,7 @@ import {
   readPluginVersion
 } from "../state/config.mjs";
 import { loadHostState } from "../state/host.mjs";
+import { createDesktopViewStore } from "../state/desktop-view.mjs";
 import { PLUGIN_ROOT, pluginDataPaths, pluginDataPathsIn, resolveDshHome } from "../state/paths.mjs";
 import { createPanelProxy } from "./panel.mjs";
 import { createLinkInspector } from "./link.mjs";
@@ -39,6 +40,8 @@ const PAIRING_REFRESH_MS = 15000;
 
 /** Cap on a settings-page POST body (rename is a few dozen bytes). */
 const SETTINGS_BODY_LIMIT = 8 * 1024;
+/** Cap on the desktop view snapshot (the saved session-order arrays). */
+const DESKTOP_VIEW_BODY_LIMIT = 1024 * 1024;
 
 /**
  * Read a small JSON body from a Node request. Used by the same-origin settings
@@ -53,6 +56,40 @@ function readSettingsBody(request) {
     request.on("data", (chunk) => {
       size += chunk.length;
       if (size > SETTINGS_BODY_LIMIT) {
+        rejectBody(new Error("body too large"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (text.trim().length === 0) {
+        resolveBody({});
+        return;
+      }
+      try {
+        resolveBody(JSON.parse(text));
+      } catch {
+        rejectBody(new Error("invalid JSON body"));
+      }
+    });
+    request.on("error", rejectBody);
+  });
+}
+
+/**
+ * Read the desktop view snapshot posted by the DSH client bundle.
+ * @param {import("node:http").IncomingMessage} request
+ * @returns {Promise<unknown>}
+ */
+function readDesktopViewBody(request) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let size = 0;
+    request.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > DESKTOP_VIEW_BODY_LIMIT) {
         rejectBody(new Error("body too large"));
         request.destroy();
         return;
@@ -91,6 +128,8 @@ export async function createRemoteRuntime(options) {
     : pluginDataPaths(resolveDshHome(config.dshHome));
 
   await ensureDir(paths.dir);
+  const desktopView = createDesktopViewStore({ filePath: paths.desktopView, logger, now });
+  await desktopView.load();
   const hostState = await loadHostState(paths.host, { now, hostName: hostname(), logger });
   // 电脑端身份密钥（X25519）：写进二维码、health 和配对握手。
   const hostKey = await loadOrCreateHostKey(join(paths.dir, "host-key.json"));
@@ -166,6 +205,7 @@ export async function createRemoteRuntime(options) {
   service.hostKeyProvider = () => hostKey.publicKeyText;
   service.e2eSessions = e2eSessions;
   service.updateProvider = () => updater.snapshot();
+  service.desktopViewProvider = () => desktopView.snapshot();
 
   // Optional reverse proxy to a host-local dashboard (WorkBuddy's wb-proxy by
   // default). Undefined when config.panelUrl is disabled, which also clears the
@@ -558,6 +598,48 @@ export async function createRemoteRuntime(options) {
               response.end(body);
             }
           }), "dsh-remote: settings state route");
+          // 桌面视图偏好（排序）：DSH 页面里的客户端模块把 localStorage 里的
+          // `dsh.workspace.view.v5` 发到这里；手机端 GET /v1/sessions 读走。
+          webCtx.effect(() => webCtx.webServer.register({
+            kind: "exact",
+            path: "/dsh-remote/view",
+            handler: async (request, response) => {
+              const json = (status, body, extraHeaders = {}) => {
+                response.writeHead(status, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                  ...extraHeaders
+                });
+                response.end(JSON.stringify(body));
+              };
+              if (request.method === "GET") {
+                json(200, { view: desktopView.snapshot() });
+                return;
+              }
+              if (request.method !== "POST") {
+                json(405, { error: "method-not-allowed" }, { allow: "GET, POST" });
+                return;
+              }
+              const contentType = String(request.headers["content-type"] ?? "");
+              if (!contentType.toLowerCase().includes("application/json")) {
+                json(415, { error: "unsupported-media-type", message: "content-type must be application/json" });
+                return;
+              }
+              let body;
+              try {
+                body = await readDesktopViewBody(request);
+              } catch (error) {
+                json(400, { error: "invalid-argument", message: String(error?.message ?? error) });
+                return;
+              }
+              const saved = desktopView.set(body);
+              if (saved === null) {
+                json(400, { error: "invalid-argument", message: "desktop view must be an object" });
+                return;
+              }
+              json(200, { ok: true, orderBy: saved.orderBy, updatedAt: saved.updatedAt });
+            }
+          }), "dsh-remote: desktop view route");
           // 给已配对设备改名（只存本机 devices.json，手机端看不到）。只接受
           // application/json：跨站表单（text/plain）带不上这个头，浏览器会先
           // 预检，而这里不放行跨站来源。

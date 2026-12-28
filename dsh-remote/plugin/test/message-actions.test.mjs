@@ -18,6 +18,11 @@ test('authenticated forks preserve the exact cut and are idempotent across doubl
     assert.equal(calls[0].options.atSeq, 42);
     assert.equal((await send({ ...body, atSeq: 1.5 })).status, 400);
     assert.equal((await send({ ...body, atSeq: -1 })).status, 400);
+    // 会话行菜单的「分叉会话」不带 atSeq：DSH 取最近一个已完成轮次。
+    const rowFork = await send({ requestId: 'row-fork' });
+    assert.equal(rowFork.status, 200);
+    assert.equal(calls.at(-1).options.atSeq, undefined);
+    assert.equal(Object.hasOwn(calls.at(-1).options, 'atSeq'), false);
   } finally { await h.close(); }
 });
 

@@ -562,7 +562,70 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /* 桌面端「手动排序」只存在浏览器本地（dsh.workspace.view.v5）；Host 接口拿不到。
+     * 这里在 DSH 页面里轮询它，通过同源 /dsh-remote/view 交给插件，手机端
+     * GET /v1/sessions 再读走，App 就能和电脑端显示同样的顺序。 */
+    var DESKTOP_VIEW_STORAGE_KEY = "dsh.workspace.view.v5";
+
+    function readDesktopView() {
+      try {
+        var raw = window.localStorage.getItem(DESKTOP_VIEW_STORAGE_KEY);
+        if (typeof raw !== "string" || raw.length === 0) return null;
+        var parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return null;
+        return {
+          orderBy: parsed.orderBy === "manual" ? "manual" : "updated",
+          sessionOrderByAccount: parsed.sessionOrderByAccount && typeof parsed.sessionOrderByAccount === "object"
+            ? parsed.sessionOrderByAccount
+            : {},
+        };
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function syncDesktopView(ctx) {
+      // 只同步桌面应用（dsh-app://）；浏览器里另开的 DSH 页面可能是别的视图，
+      // 不能拿它覆盖用户电脑端的手动排序。
+      try {
+        if (!window.location || window.location.protocol !== "dsh-app:") return;
+      } catch (error) {
+        return;
+      }
+      var last = "";
+      var stopped = false;
+      function tick() {
+        if (stopped) return;
+        var view = readDesktopView();
+        if (view === null) return;
+        var body = JSON.stringify(view);
+        if (body === last) return;
+        fetch("/dsh-remote/view", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: body,
+        }).then(function (response) {
+          if (response.ok) last = body;
+        }).catch(function () {});
+      }
+      tick();
+      var timer = window.setInterval(tick, 2000);
+      window.addEventListener("storage", tick);
+      var stop = function () {
+        stopped = true;
+        window.clearInterval(timer);
+        window.removeEventListener("storage", tick);
+      };
+      if (ctx && typeof ctx.effect === "function") {
+        ctx.effect(function () { return stop; }, "dsh-remote: desktop view sync");
+        return;
+      }
+      return stop;
+    }
+
     function apply(ctx) {
+      syncDesktopView(ctx);
       ctx.slots.inject("settings.section", function () {
         return ctx.slots.register({
           name: "settings.section",

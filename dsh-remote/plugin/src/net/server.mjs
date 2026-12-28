@@ -863,6 +863,30 @@ export function createRemoteServer(options) {
     },
     {
       method: "POST",
+      pattern: /^\/v1\/sessions\/([^/]+)\/unarchive$/,
+      bodyLimit: SMALL_BODY_LIMIT,
+      handler: async ({ params }) => ({ body: await service.unarchive(decodeParam(params[0])) })
+    },
+    {
+      method: "POST",
+      pattern: /^\/v1\/sessions\/([^/]+)\/pin$/,
+      bodyLimit: SMALL_BODY_LIMIT,
+      handler: async ({ params }) => ({ body: await service.pin(decodeParam(params[0]), true) })
+    },
+    {
+      method: "POST",
+      pattern: /^\/v1\/sessions\/([^/]+)\/unpin$/,
+      bodyLimit: SMALL_BODY_LIMIT,
+      handler: async ({ params }) => ({ body: await service.pin(decodeParam(params[0]), false) })
+    },
+    {
+      method: "POST",
+      pattern: /^\/v1\/workspaces\/([^/]+)\/archive-all$/,
+      bodyLimit: SMALL_BODY_LIMIT,
+      handler: async ({ params }) => ({ body: await service.archiveAll(decodeParam(params[0])) })
+    },
+    {
+      method: "POST",
       pattern: /^\/v1\/sessions\/([^/]+)\/model$/,
       bodyLimit: SMALL_BODY_LIMIT,
       handler: async ({ params, body }) => ({ body: await service.selectModel(decodeParam(params[0]), body) })

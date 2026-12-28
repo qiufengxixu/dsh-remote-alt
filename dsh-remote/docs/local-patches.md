@@ -9,7 +9,7 @@
 > 沟通规则（用户 2026-12-12）：「**这种 bug 就直接说是 bug，不然我看不懂**」。查出来是代码
 > 缺陷（不是模式/口径/操作问题）时，第一句就写「这是个 bug」，再解释原因和修法。
 
-1. 新 APK 复制到 `D:\AI项目\DSH-APK\`；**不再保留上一版**（用户 2026-12-10：「之前的备份不用了」——`版本备份\` 里现在只剩 `说明.md`，回滚只能从源码重打）。`_stage\` 只留当前插件 tgz。插件换版时同理：`dsh-remote\dist\` **只留本机 profile 正在用的那个 tgz**，`node_modules\.dsh-remote-harness-<ver>.bak` **只留上一版**（包体见 `版本备份\说明.md`）。
+1. 新 APK 复制到 `D:\AI项目\DSH-APK\`；**不再保留上一版**（用户 2026-12-10：「之前的备份不用了」——`版本备份\` 里现在只剩 `说明.md`，回滚只能从源码重打）。`_stage\` 已于 2026-12-28 删除（里面只有当前插件 tgz 的重复副本，重打包底包用根目录当前 APK）。插件换版时同理：`dsh-remote\dist\` **只留本机 profile 正在用的那个 tgz**，`node_modules\.dsh-remote-harness-<ver>.bak` **只留上一版**（包体见 `版本备份\说明.md`）。
 2. 更新 `D:\AI项目\DSH-APK\SHA256SUMS.txt`：新哈希 + 这一版做了什么。
 3. 更新 `D:\AI项目\DSH-APK\说明.txt`：版本号、这一版改了什么、回滚目录（版本备份\ 里那 3 个）。
 4. **同步 `DSH-分享\`**（2026-12-05 用户要求恢复）：换 APK、删旧 APK、**更新 `DSH-分享\SHA256SUMS.txt`**、**把 `说明.txt` 覆盖成 `DSH-分享\安装说明.txt`**。安装说明里的连法推荐必须保持：**同一局域网 → 局域网直连；不在同一局域网 → 樱花 frp；Tailscale 只作备选**，同时保留「只配一条也能用」的选择空间（0.4.13 起文档按「连接方式怎么选 / 基础安装 / 可选线路 A·B·C / 验收 / 常见问题 / 卸载」组织）。
@@ -6699,6 +6699,299 @@ API 返回 200，`github.com/.../releases/latest` 与 `expanded_assets` 页面�
 `C3171582B3E2DF90A68880C7F2BBF1E99A1212C903D6DAEA3A14131CEF20B491`。
 本机 profile 已同步到 0.3.52（`.dsh-remote-harness-0.3.51.bak` 为上一版，0.3.48 的旧备份已删），
 插件需要重启 DSH 才生效。
+
+### 14.202 App 0.5.38 + 插件 0.3.53：会话管理（视图选项 / 会话行菜单）、设置页顶部对齐、图片重试（2026-12-28）
+
+**会话管理**（用户 2026-12-28 按电脑端截图提出）：
+
+- 首页徽标行右侧新增「会话管理」下拉菜单（不是底部弹层）：**分组方式**（按工作区 / 按工作区树 / 单列表）
+  和**筛选会话**（隐藏已归档 / 全部对话（显示已归档）/ 仅显示已归档）。两个设置都**按电脑分开存**
+  （`dshremote_session_grouping_v1:<hostKey>` / `dshremote_session_view_v1:<hostKey>`），
+  切换电脑互不影响，主机 id 升级时迁移。
+- 按工作区树按路径找最近已注册祖先项目嵌套（与电脑端一致，子项目向右缩进）；单列表把所有项目的对话合到一张卡。
+  暂不做「手动排序」（电脑端靠拖拽写回顺序，手机列表没有拖拽）。
+- 会话行右侧「⋯」是锚定在行上的下拉菜单（`Menu`）：置顶 / 取消置顶、重命名、分叉会话
+  （不带 atSeq，由 DSH 取最近一个已完成轮次）、复制 Session ID、归档 / 取消归档。
+  不做「标为未读」（阅读状态在 DSH 的 `sessionStatus` 服务里，插件未接）、不做「在应用中打开」（手机无对应含义）。
+- 已归档行置灰、带「已归档」角标，点按提示取消归档；置顶行带「已置顶」并排在项目最前。
+- 项目「⋯」菜单新增「归档所有会话」（插件新增 `archiveAllSessions`）。
+- 插件侧新增：`POST /v1/sessions/:id/unarchive`、`/pin`、`/unpin`、`/v1/workspaces/:id/archive-all`；
+  `GET /v1/sessions` 支持 `archived=hide|include|only`，行上带 `archived` / `pinned`；
+  能力位新增 `pinSessions` / `sessionManage`（旧插件不会显示不完整的入口）。
+
+**设置页顶部**：徽标改用本机别名（和首页一致），刷新按钮并入「我的电脑」徽标框内（`ConnectionBadge onRefresh`），
+「连接」标签和徽标同一行，首张卡片与首页第一张卡片同为 160dp 起点。
+
+**图片「看不见了」的修法**：图片取回（`lib/secure-image.ts`）原来一次失败就永久「图片暂不可用」——
+通道刚好在重连时 `getSecureChannel()` 为空、或取图请求卡住，都不会再试。现在：
+通道为空时先等它回来（2 秒）；取图带 20 秒超时（AbortSignal）；失败重试两次（300ms / 1.2s）；
+通道建立/断开时 hook 自动重试；点「图片暂不可用，点按重试」可手动重试；换了图片 / 重新取到文件后失败状态自动清掉
+（按失败时的 URI 记，不用 effect 清状态）。用户图片消息同样支持点按重试。
+新增测试 `secure-image.test.mjs`（重试成功 / 等通道回来 / 超时中止）和通道订阅测试。
+
+验证：App **795/795**、`tsc --noEmit`、`expo lint` 通过；插件 **275/275**。
+
+版本：App **0.5.38**（versionCode **249**）；APK `dsh-remote-0.5.38.apk`，
+76,035,162 B，SHA-256
+`44858B67247A59D01689BEDEA366141822F171CD04567FA676D370641C9B8547`。
+插件 **0.3.53**：`dsh-remote-harness-0.3.53.tgz`，209,755 B，SHA-256
+`DE86B89A2818025A8CA28C362925A08178916C4860789747BA9D3689668A019E`。
+本机 profile 已同步到 0.3.53（`.dsh-remote-harness-0.3.52.bak` 为上一版，0.3.51 的旧备份已删），
+插件需要重启 DSH 才生效。
+
+### 14.203 App 0.5.39（被 0.5.40 取代）：归档超时后先刷新确认（2026-12-28）
+
+用户 0.5.38 真机反馈：在会话行归档时弹「归档失败 · 连接 Host 超时（请求超时）」，
+但 `~/.dsh/storages/workspace.json` 在 16:12:16 已经写入了这条归档 —— 电脑端其实归档成功，
+只是响应在 30 秒超时之后才回来（DSH 的归档要排在工作区注册表的写队列里，冷会话还可能先扫一遍会话头）。
+
+实测（真实宿主，用临时配对设备跑 `archive` / `unarchive`）：归档 **11 ms**、取消归档 **10 ms**，
+重复调用 10 ms —— 电脑端并不慢，30 秒超时不是归档本身花掉的，而是那一刻手机到电脑的链路
+（局域网 / 隧道）卡住，请求或响应在路上丢了。所以「把超时调大」不是根治；真正的修法是
+**归档是幂等的，超时后刷新列表确认一次**，电脑端已归档就当成功（0.5.40 又补了超时自动重试一次）。
+
+修法（App 侧）：
+
+- 归档 / 取消归档都是幂等的：请求超时或断线时，先刷新一次会话列表确认结果
+  —— 隐藏视图下这一行消失、或显示视图下 `archived: true` 就算成功，不再弹失败；
+  确认没生效才抛出原来的错误。取消归档同理（恢复后 `archived !== true` 算成功）。
+- 新增测试 `archive-timeout.test.mjs`（3 条：归档超时但电脑已归档→成功；超时且没归档→仍失败；
+  取消归档超时但电脑已恢复→成功）。
+
+验证：App **798/798**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.53）。
+
+版本：App **0.5.39**（versionCode **250**）；APK `dsh-remote-0.5.39.apk`，
+76,035,162 B，SHA-256
+`DD252352E5C9945F854B925D72ADB8E83533650179F3B92AC059859B8C63CDFE`。
+插件 **0.3.53**（未改）：`dsh-remote-harness-0.3.53.tgz`，209,755 B，SHA-256
+`DE86B89A2818025A8CA28C362925A08178916C4860789747BA9D3689668A019E`。
+本机 profile 仍是 0.3.53；插件需要重启 DSH 才生效（上一版已提示）。
+
+### 14.204 App 0.5.40：归档超时自动重试一次；地址探测缓存随换地址 / 回前台作废（2026-12-28）
+
+**1）归档**：实测电脑端归档 11 ms，所以 0.5.39 的「超时 60 秒」没用（已撤掉）。
+归档 / 取消归档在电脑端是幂等的（已归档再归档是 no-op），把它们加入 `isRetriableRequest`：
+超时 / 断线自动重试一次；两次都超时再由 store 刷新列表确认（0.5.39 那条逻辑保留）。
+最坏等待约 60 秒，正常一次就成。
+
+**2）设置页「局域网（超时）」**：用户 16:38 截图显示「线路：局域网直连」但地址行写「（超时）」——
+连接明明走的就是这个局域网地址。原因是 `lib/link-probe.ts` 的探测结果**按进程缓存**
+（「每次开 App 只测一次」），App 从公网切回局域网（`resume` 的择优 / `switchOrigin`）后缓存没作废，
+设置页还挂着切之前的「（超时）」。
+
+修法：`store` 在 `switchOrigin`、`openStoredHost`（连上时）、`resume`（回到前台连上时）调用
+`resetProbeSession()`；`LinkAddressList` 的 effect 依赖加上 `input.baseUrl` / `input.status`，
+缓存被作废后设置页会自动重新探测。新增 `link-probe.test.ts` 一条（缓存命中 / reset 后重测）。
+
+验证：App **800/800**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.53）。
+
+版本：App **0.5.40**（versionCode **251**）；APK `dsh-remote-0.5.40.apk`，
+76,035,162 B，SHA-256
+`9B18BFDAF34B0E08F23E6C5D05C49BE822083D129C92F726C78907BB8B047B89`。
+插件 **0.3.53**（未改）：`dsh-remote-harness-0.3.53.tgz`，209,755 B，SHA-256
+`DE86B89A2818025A8CA28C362925A08178916C4860789747BA9D3689668A019E`。
+
+### 14.205 App 0.5.41：取消归档超时也按成功确认（静默刷新重试几次）；0.5.40 的「先确认」只试了一次（2026-12-28）
+
+用户反馈：0.5.40 后取消归档仍弹「连接 Host 超时（请求超时）」，实际刷新一下已经恢复。
+
+查证：归档 / 取消归档在 `client` 里都已加入超时重试（0.5.40），但 store 的确认只做**一次**刷新
+（`refreshSessions()`）—— 链路还没恢复时这次刷新同样超时：既把 `sessionsError` 设成
+「连接 Host 超时（请求超时）」（列表顶上的红条，用户截图里就是它），又让确认失败、弹出
+「取消归档失败」。0.5.40 没有把「确认」和「重试」做到位，不只是归档。
+
+修法：
+
+- `refreshSessions({ silent: true })`：后台确认用 —— 不闪加载态、失败不写 `sessionsError`
+  （不弹红条）、不写连接错误（401 仍会提示重新配对）。
+- `confirmSessionState()`：归档 / 取消归档超时后，**静默刷新最多 3 次（0 / 1 / 3 秒）**，
+  任意一次看到目标状态（归档：隐藏视图行消失或 `archived: true`；取消归档：行恢复且
+  `archived !== true`，或仅归档视图下消失）就算成功，不再报错；确认成功后直接用这次
+  刷新结果，不再额外刷新一次。
+- 归档 / 取消归档的确认逻辑合并到同一个 helper，两边行为一致。
+
+验证：App **800/800**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.53）。
+
+版本：App **0.5.41**（versionCode **252**）；APK `dsh-remote-0.5.41.apk`，
+76,039,258 B，SHA-256
+`829437F5241164D91AFC15926E2417E5FDBA91B91541FBEA52CB63BBDD759AEA`。
+插件 **0.3.53**（未改）：`dsh-remote-harness-0.3.53.tgz`，209,755 B，SHA-256
+`DE86B89A2818025A8CA28C362925A08178916C4860789747BA9D3689668A019E`。
+
+### 14.206 App 0.5.42 + 插件 0.3.54：已归档不自动下载；取消归档不再留超时红条；桌面手动排序同步（2026-12-28）
+
+用户 2026-12-28 反馈三件事：①「持续下载全部」开着时，只要把会话管理切到
+「全部对话 / 仅显示已归档」，归档会话也开始自动下载；②取消归档后仍弹「请求超时」，
+但电脑上已经恢复，而且这个超时红条一直留着；③手机上的会话排序和电脑端不一样
+（电脑端是手动排序）。
+
+**① 已归档不自动下载。** 根因：`scheduleAutoFollow()` 直接遍历 `state.sessions`，
+而这份列表受「归档视图」影响；切到 `include` / `only` 后归档行出现，就被当成
+新会话自动转成 follow。另外 `setArchiveFollowAll(true)`、项目级「持续下载整个项目」
+也把当前视图里的归档行算进去；后台补齐扫描和实时订阅同样没有按归档过滤。
+
+修法：
+
+- 插件 `GET /v1/sessions` 第一页新增 `archivedSessionIds`（全量归档集合，不受当前
+  归档视图影响）；App 存 `archivedIds`。
+- `scheduleAutoFollow` / `applyFollowIfWanted` / 全局开关 / 项目开关 / 15 秒补齐扫描 /
+  `archiveCatchUp` 批量 / 后台订阅全部跳过归档；看到归档行还在 follow 就静默停掉
+  （`archiveStopFollowMany` 新增 `quiet`）。
+- 归档成功时立刻写入 `archivedIds`；列表里移除 / 置灰不再依赖刷新。
+
+**② 取消归档不再误报超时。** 根因：取消归档请求本身成功，但紧接着的非静默
+`refreshSessions()` 在链路抖动时超时，既设置 `sessionsError`（列表顶部红条），
+又让界面停在旧状态；更早的刷新失败还可能晚到，把后来已经成功的列表重新盖成错误。
+0.5.41 的超时确认只做了静默刷新，但静默成功不会清掉旧错误。
+
+修法：
+
+- 归档 / 取消归档成功后先乐观更新本地行（归档：hide 移除、include 置灰；
+  取消归档：only 移除、include 恢复），清掉 `sessionsError`，再发静默刷新；
+  刷新失败不弹错误。
+- 静默刷新成功也清 `sessionsError`。
+- `refreshSessions` 加请求序号：旧刷新失败不再覆盖后来成功的列表，静默失败也不点亮红条。
+- 超时确认（0.5.41）保留，现在确认成功会把旧红条一并清掉。
+
+**③ 桌面手动排序同步。** 根因：电脑端「手动排序」只存在渲染器 localStorage
+（`dsh.workspace.view.v5` 的 `sessionOrderByAccount`），Host API 没有；App 一直按
+「置顶 + 最近更新」排序。
+
+修法：
+
+- 插件客户端模块（`client/index.js`）在桌面应用（`dsh-app://`）里每 2 秒轮询这个
+  localStorage，变化时同源 POST `/dsh-remote/view`；Host 存 `desktop-view.json`
+  （重启后仍在），`GET /v1/sessions` 第一页下发 `desktopView`（`orderBy`、
+  `sessionOrderByAccount`、Host 的 `pinnedSessionIds` 顺序）。
+- App 新增 `lib/desktop-order.ts`，复刻桌面 `reconcileManualOrder` + `sectionMembers`：
+  工作区 / 未分组（`''`）/ 单列表（`__flat_session_order__`）分别用手动顺序；
+  新会话按最近更新接在后面；置顶未归档的排最前；归档会话保持桌面位置或排最后。
+  没有桌面视图（旧插件）时退回原来的「置顶 + 最近更新」。
+- 离线快照也存 `desktopView`，断网打开顺序一致。
+- 只同步桌面应用（`dsh-app://`）；浏览器里另开的 DSH 页面不会覆盖电脑端的手动排序。
+
+验证：App **810/810**（新增 `desktop-order.test.ts` 7 条、`archive-regressions.test.mjs`
+3 条）、`tsc --noEmit`、`expo lint` 通过；插件 **281/281**（新增
+`desktop-view.test.mjs` 3 条、`settings-client.test.mjs` 2 条、`routes.test.mjs` 1 条）。
+
+版本：App **0.5.42**（versionCode **253**）；APK `dsh-remote-0.5.42.apk`，
+76,043,354 B，SHA-256
+`184336AA04F10F6EF8925A3C63CED01577C44870E81E09C484458771E84494B3`。
+插件 **0.3.54**：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机 profile 已换成 0.3.54（上一版备份 `.dsh-remote-harness-0.3.53.bak`）；
+**插件需要重启 DSH 才生效**（新的客户端模块负责把桌面排序送上来）。
+
+### 14.207 App 0.5.43：已归档会话整行调淡（60% 不透明）（2026-12-28）
+
+用户反馈：已归档和未归档的会话颜色太接近，尤其是开着壁纸时，字体颜色几乎一样。
+根因：已归档行只把标题换成 `text-muted`；开启「字体增强」后 `--color-muted` 是
+`#1c1c1c`、前景是 `#000`，两者几乎看不出区别。
+
+修法：已归档行的内容（标题、图标、时间、角标、箭头、`⋯` 菜单）统一
+`opacity-60`；未归档、行分隔线和卡片底色不变。先给用户看了 2×2 对照预览
+（`.build/preview-archived-fade.png`，普通背景 / 壁纸+字体增强 × 现在 / 改后），
+用户确认后再出包。
+
+验证：App **810/810**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.54）。
+
+版本：App **0.5.43**（versionCode **254**）；APK `dsh-remote-0.5.43.apk`，
+76,043,354 B，SHA-256
+`15EC4C8EEE0F727F8E664564A2D826AA4B7B941500D19409465B1029CCD45BF5`。
+插件 **0.3.54**（未改）：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机 profile 是 0.3.54；**插件需重启 DSH 才生效**（上一版已提示）。
+
+### 14.208 App 0.5.44：下载线路名显示「樱花 frp」；下载速度显示稳定（2026-12-28）
+
+用户 2026-12-28 反馈两件事：①用樱花 frp 下载时进度卡显示「公网」而不是「樱花 frp」，
+之前做的映射表没生效；②下载速度不稳定、经常掉速。
+
+**① 下载线路名。** 映射表本身没有问题（`link-label.ts` 认 `nyat.app` /
+`natfrp.com` 等，`resolveDownloadRoute` 也确实返回 `label: '樱花 frp'`）。真正的
+bug 在 `download-progress.ts`：`startDownload()` 的参数没有 `routeLabel`，
+`download-action.tsx` 用展开对象传入，TypeScript 不报错，运行时这个字段被丢掉；
+进度卡 `shortRouteLabel('public', undefined)` 于是退回「公网」。
+
+修法：`startDownload` 接受 `routeLabel` 并写进 `active`；新增
+`download-progress.test.ts` 用例（保留「樱花 frp」、进度更新不丢）和
+`download-route.test.ts` 用例（frp 入口直接 / LAN 探测失败时都返回「樱花 frp」）。
+
+**② 下载速度显示波动。** `download-progress.ts` 的采样窗口裁剪条件是
+`now - samples[0].at > SPEED_WINDOW_MS`。慢链路（512 KB 一帧、约每 400–900 ms
+一帧）下，刚凑到 3 帧、跨度还不到 1 秒就被裁回 2 帧，`measureSpeed` 一直停在
+「最近两帧瞬时速度」分支，平均分支永远进不去，所以速度数字随每个分片到达大幅
+跳动，看起来像不停掉速。修法：丢弃最旧样本前要求倒数第二条也已满 1 秒
+（`now - samples[1].at >= SPEED_WINDOW_MS`），保证窗口至少跨 1 秒再走平均；
+`startDownload` 同时重置 `shownSpeed` / `speedShownAt`，不把上一次保存的限流
+状态带进新下载。新增一条 400–500 ms 抖动分片的用例。
+
+**仍受限于隧道本身**：樱花免费档隧道限速 10 Mibps（约 1.25 MB/s）且节点共享，
+真实吞吐会有波动，这不是 App 能提高的；本次修的是速度**显示**被瞬时值放大的问题。
+文件传输仍走 512 KB 加密分片 + Range 续传，没有改协议。
+
+**清理**：删除 `_stage\`（里面只剩当前插件 tgz 的重复副本，没有脚本引用；发布规则已同步更新）、
+旧版 APK、`.expo` 缓存、verify 的 `.apk-icons` 与旧 `.app-build-report.json`。根目录
+只保留当前 APK 与当前插件 tgz；`.build` 里仍有 `platform-tools`（真机 adb 调试用，约
+17 MB）与 `lofter` 宣传素材（约 1.8 MB），不是构建产物，按需保留或删除。
+
+验证：App **813/813**、`tsc --noEmit`、`expo lint` 通过；插件无改动（**281/281**，仍 0.3.54）。
+
+版本：App **0.5.44**（versionCode **255**）；APK `dsh-remote-0.5.44.apk`，
+76,043,354 B，SHA-256
+`A7FE51A99114E35672D973F26734F39C3FF6B03195BA532089A803145839DB7E`。
+插件 **0.3.54**（未改）：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机运行中的插件已是 0.3.54，无需再重启。
+
+### 14.209 App 0.5.45：断线/静默快速换线；线路顺序只列现有线路；有壁纸时主按钮自动 tonal（2026-12-28）
+
+用户 2026-12-28 反馈：①当前线路不可用（例如局域网突然断了）后切换其他线路非常慢；
+②只有两条连接方式，「自定义」线路顺序里却有三个（多出 Tailscale），问新增连接方式
+会不会自动变；③「永久保存」按钮没有适配背景，要求顺便查其他没适配的地方。
+
+**① 快速换线。**
+
+- `sse.ts`：连接阶段的 fetch 原来没有截止时间，地址失联时可能等操作系统超时（很长）。
+  新增 `connectTimeoutMs`（默认 8 秒），到时间主动 abort 并触发 close。
+- `store.ts`：SSE `close` 事件立即调用 `failoverFromBrokenLink()`——先作废 5 秒的
+  origin race 缓存，再对全部已知地址重新竞速；只有当前地址 `/v1/health` 确实不通
+  时才 `switchOrigin`（正常抖动不会误切）。不再等 SSE 在死地址上按 1→30 秒退避。
+- 心跳看门狗：服务端每 15 秒发一次 `ping`（`client.ts` 现在把它映射成 `heartbeat`
+  事件）；超过 20 秒没有任何帧/心跳时也触发同一次换线，早于 SSE 的 45 秒 idle 超时。
+- `resume()` 失败路径不再逐个 `switchOrigin`（每个死地址最坏 ~8 秒），改为一次竞速
+  选可达地址；实时流已经断了时，即使有回合在跑也允许换线。
+- 换线后新事件流超过 2 秒才 open 时，记下 `reopenOnOpen`，open 处理器补一次
+  `reopenAfterReconnect`，避免会话订阅丢在半路。
+- 测试：新增 `origin-failover.test.mjs` 2 条（死 LAN 快速切到公网；当前地址仍通时不误切）
+  与 SSE 连接超时用例。
+
+**② 线路顺序只列这台电脑实际有的线路类别。** 根因：弹层把 `LINE_KINDS` 三类
+（局域网 / Tailscale / 公网入口）固定全列，即使没有 Tailscale 地址也显示。现在
+`line-prefs.ts` 的 `linePrefsRows` 按 `availableKinds` 过滤，设置页从当前/备用/学到的
+地址和宿主上报的地址计算实际类别；底部的「按顺序自动选」同样只显示实际类别。
+保存时隐藏类别如果本来在启用顺序里会保留下来（`mergeLinePrefsSelection`），以后
+出现时自动重新出现（未启用的保持未勾选）。同一类别里新增地址不会多出一行——顺序
+是按类别排的，同一类内部由竞速选最快地址；公网入口那一行显示当前服务名。
+
+**③ 有壁纸时主按钮自动 tonal。** 根因：`AppButton` / `Button` 的 `primary` 一直是
+实心色（界面规则里原本允许按钮实心），在壁纸上就是唯一一块不透明色块；`tonal`
+变体早已存在（`bg-primary/20` + 描边 + `text-primary`）。现在 `Button` 和
+`AppButton` 在「壁纸开着」时自动把 `primary` 解析为 `tonal`，没有壁纸（或背景开关
+关闭）时保持原来的实心主按钮；loading 指示器颜色同步。Tool approval 里自绘的
+「Allow once」也在壁纸模式下改为描边 + 染色（高风险用 destructive 染色）。
+审计结果：所有页面都有 `ScreenFrame`/`ScreenBackdrop`（`pair.tsx` 也已有），菜单、
+弹层、提示、进度卡、输入胶囊都有 `WallpaperPlate`；剩下的实心只有状态圆点、细
+进度条、主题色色板等允许的小元素。
+
+验证：App **819/819**、`tsc --noEmit`、`expo lint` 通过；插件无改动（**281/281**，仍 0.3.54）。
+
+版本：App **0.5.45**（versionCode **256**）；APK `dsh-remote-0.5.45.apk`，
+76,051,546 B，SHA-256
+`7F5760BEADBF208132270DBD27C53F7DD2AE63700A6BF132954813D59FDFA382`。
+插件 **0.3.54**（未改）：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机运行中的插件已是 0.3.54，无需重启。
 
 ## 15. 已知限制
 

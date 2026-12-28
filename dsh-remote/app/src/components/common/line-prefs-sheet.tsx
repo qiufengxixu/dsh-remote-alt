@@ -19,29 +19,19 @@ import {
   DEFAULT_LINE_PREFS,
   LINE_KINDS,
   lineKindLabel,
-  normalizeLinePrefs,
+  linePrefsRows,
+  mergeLinePrefsSelection,
   type LineKind,
+  type LinePrefsRow,
   type LinePrefs,
 } from '../../lib/line-prefs';
-
-interface Row {
-  kind: LineKind;
-  on: boolean;
-}
-
-function buildRows(prefs: LinePrefs): Row[] {
-  const order = normalizeLinePrefs(prefs).order;
-  return [
-    ...order.map((kind) => ({ kind, on: true })),
-    ...LINE_KINDS.filter((kind) => !order.includes(kind)).map((kind) => ({ kind, on: false })),
-  ];
-}
 
 export function LinePrefsSheet({
   visible,
   prefs,
   saved,
   publicName = '公网',
+  availableKinds,
   onClose,
   onApply,
 }: {
@@ -51,29 +41,42 @@ export function LinePrefsSheet({
   saved: boolean;
   /** 公网这一类在界面上的具体名字（如「樱花 frp」）。 */
   publicName?: string;
+  /** 这台电脑实际有的线路类别；空数组/未传 = 显示全部三类。 */
+  availableKinds?: readonly LineKind[];
   onClose: () => void;
   onApply: (prefs: LinePrefs, save: boolean) => void;
 }) {
   // 不显示时直接不挂载：每次打开都是一份新的草稿，也就不需要在 effect 里同步状态。
   if (!visible) return null;
-  return <SheetBody prefs={prefs} saved={saved} publicName={publicName} onClose={onClose} onApply={onApply} />;
+  return (
+    <SheetBody
+      prefs={prefs}
+      saved={saved}
+      publicName={publicName}
+      availableKinds={availableKinds}
+      onClose={onClose}
+      onApply={onApply}
+    />
+  );
 }
 
 function SheetBody({
   prefs,
   saved,
   publicName,
+  availableKinds,
   onClose,
   onApply,
 }: {
   prefs: LinePrefs;
   saved: boolean;
   publicName: string;
+  availableKinds?: readonly LineKind[];
   onClose: () => void;
   onApply: (prefs: LinePrefs, save: boolean) => void;
 }) {
   const insets = useSafeAreaInsets();
-  const [rows, setRows] = useState<Row[]>(() => buildRows(prefs));
+  const [rows, setRows] = useState<LinePrefsRow[]>(() => linePrefsRows(prefs, availableKinds));
   const enabled = rows.filter((row) => row.on);
   const canApply = enabled.length > 0;
 
@@ -86,8 +89,8 @@ function SheetBody({
       const next = [...current];
       const target = index + delta;
       if (target < 0 || target >= next.length) return current;
-      const item = next[index] as Row;
-      next[index] = next[target] as Row;
+      const item = next[index] as LinePrefsRow;
+      next[index] = next[target] as LinePrefsRow;
       next[target] = item;
       return next;
     });
@@ -95,8 +98,16 @@ function SheetBody({
 
   const apply = (save: boolean) => {
     if (!canApply) return;
-    onApply({ order: enabled.map((row) => row.kind) }, save);
+    onApply(mergeLinePrefsSelection(prefs, enabled.map((row) => row.kind), availableKinds), save);
   };
+
+  const available = availableKinds === undefined || availableKinds.length === 0
+    ? LINE_KINDS
+    : availableKinds;
+  const defaultLabel = DEFAULT_LINE_PREFS.order
+    .filter((kind) => available.includes(kind))
+    .map((kind) => lineKindLabel(kind, publicName))
+    .join(' → ');
 
   return (
     <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
@@ -154,7 +165,7 @@ function SheetBody({
 
           {enabled.length === 1 ? (
             <Text className="text-[11px] leading-4 text-warning">
-              {'现在只会用「' + lineKindLabel((enabled[0] as Row).kind, publicName) + '」；它连不上时 App 会显示连不上，不会自动换线。'}
+              {'现在只会用「' + lineKindLabel((enabled[0] as LinePrefsRow).kind, publicName) + '」；它连不上时 App 会显示连不上，不会自动换线。'}
             </Text>
           ) : null}
 
@@ -178,7 +189,7 @@ function SheetBody({
                 disabled={!canApply}
                 // 二次确认：这条会立刻把顺序改回默认并关掉窗口（0.4.72）。
                 onPress={() =>
-                  Alert.alert('恢复默认线路顺序？', '按 局域网 → 公网 → Tailscale 重新排。', [
+                  Alert.alert('恢复默认线路顺序？', '按 ' + defaultLabel + ' 重新排。', [
                     { text: '取消', style: 'cancel' },
                     {
                       text: '恢复默认',
