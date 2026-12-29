@@ -22,6 +22,39 @@ test('workspace files use DSH scoped backend and preserve byte data, not raw fil
   assert.deepEqual(calls[2][3], { offset: 1, limit: 3000 });
   await assert.rejects(b.readFile('missing','a','bytes'), { code: 'session-not-found' });
 });
+test('DSH 0.4 workspaceFiles uses scopeOf and location objects', async () => {
+  const calls = [];
+  const scope = { sessionId: 's', roots: [{ host: { kind: 'local' }, rootDir: 'D:/project' }] };
+  const b = bridge({ workspaceFiles: {
+    scopeOf: async (...args) => { calls.push(['scope', ...args]); return scope; },
+    stat: async (...args) => { calls.push(['stat', ...args]); return { bytes: 4 }; },
+    readBytes: async (...args) => { calls.push(['bytes', ...args]); return { data: new Uint8Array([1,2,3,4]), absolutePath: 'D:/project/a.png' }; },
+    read: async (...args) => { calls.push(['text', ...args]); return { text: 'native', eof: true }; },
+  } });
+  assert.deepEqual((await b.readFile('s', 'a.png', 'bytes')).data, Buffer.from([1,2,3,4]));
+  assert.equal(calls[0][0], 'scope');
+  assert.equal(calls[0][1], 's');
+  assert.ok(calls[0][2] instanceof AbortSignal);
+  assert.deepEqual(calls[1].slice(0, 3), ['stat', scope, { path: 'a.png' }]);
+  assert.deepEqual(calls[2].slice(0, 4), ['bytes', scope, { path: 'a.png' }, {}]);
+  assert.equal((await b.readFile('s', 'a.ts', 'text')).text, 'native');
+  assert.deepEqual(calls[4].slice(0, 3), ['text', scope, { path: 'a.ts' }]);
+  assert.deepEqual(calls[4][3], { offset: 1, limit: 3000 });
+});
+test('compatibility reports the workspaceFiles API shape and missing methods', () => {
+  const modern = bridge({ workspaceFiles: {
+    scopeOf: async () => ({ sessionId: 's', roots: [] }),
+    read: async () => ({}), readBytes: async () => ({}), stat: async () => ({}),
+  } });
+  assert.equal(modern.compatibilityInfo().workspaceFiles, 'scopeOf');
+  assert.equal(modern.compatibilityInfo().issues.filter((issue) => issue.id.startsWith('workspaceFiles.')).length, 0);
+  const legacy = bridge({ workspaceFiles: {
+    read: async () => ({}), readBytes: async () => ({}), stat: async () => ({}),
+  } });
+  assert.equal(legacy.compatibilityInfo().workspaceFiles, 'legacy');
+  const broken = bridge({ workspaceFiles: {} });
+  assert.ok(broken.compatibilityInfo().issues.some((issue) => issue.id === 'workspaceFiles.readBytes' && issue.severity === 'error'));
+});
 test('file caps stop oversized reads and host permission errors remain explicit', async () => {
   let read = false;
   const b = bridge({ workspaceFiles: { stat: async () => ({ bytes: 300 * 1024 * 1024 }), readBytes: () => { read = true; } } });

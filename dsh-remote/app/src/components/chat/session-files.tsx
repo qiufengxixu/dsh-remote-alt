@@ -14,6 +14,8 @@ import { CheckIcon, DownloadIcon } from '../common/icons';
 import { DownloadProgressCard, DownloadedButton, useFileSize, useSaveDownload } from './download-action';
 import { ImageViewer } from '../common/image-viewer';
 import { useSecureImage } from '../../lib/secure-image';
+import { useArchiveImage } from '../../lib/archive-image-hooks';
+import { archiveImageUri } from '../../lib/archive-image-cache';
 import { toCodeLanguage } from './format';
 import { WallpaperPlate } from "../common/wallpaper-plate";
 
@@ -106,12 +108,15 @@ export function RemoteImage({ image }: { image: TranscriptImage }) {
   const [box, setBox] = useState(0);
   const [natural, setNatural] = useState<{ width: number; height: number }>();
   const [viewer, setViewer] = useState(false);
+  // 已经下载进档案的同一张附件：优先显示缓存字节，不依赖这次网络取图。
+  const cached = useArchiveImage(image.attachmentId);
+  const cachedUri = archiveImageUri(cached, image.mediaType);
   // `//cdn/…` is a remote URL (upgraded to https), never a workspace path.
   const remote = remoteUrl(image.url);
   const path = remote ? undefined : image.url ? desktopPath(image.url) : undefined;
   const uri = image.data ? (image.data.startsWith('data:') ? image.data : 'data:' + (image.mediaType ?? 'image/jpeg') + ';base64,' + image.data) :
-    image.attachmentId && base ? base.replace(/\/+$/, '') + '/v1/attachments/' + encodeURIComponent(image.attachmentId) :
-    remote ?? (path && base && sessionId ? workspaceFileUrl(base, sessionId, path) : /^data:/i.test(image.url ?? '') ? image.url : undefined);
+    (cachedUri ?? (image.attachmentId && base ? base.replace(/\/+$/, '') + '/v1/attachments/' + encodeURIComponent(image.attachmentId) :
+      remote ?? (path && base && sessionId ? workspaceFileUrl(base, sessionId, path) : /^data:/i.test(image.url ?? '') ? image.url : undefined)));
   const shown = useSecureImage(uri, retry);
   const failed = failedUri !== undefined && failedUri === shown;
   const authenticated = !!uri && shown === uri && !!base && (uri.startsWith(base.replace(/\/+$/, '') + '/v1/'));

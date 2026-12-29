@@ -7060,6 +7060,293 @@ bug 在 `download-progress.ts`：`startDownload()` 的参数没有 `routeLabel`�
 `4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
 本机运行中的插件已是 0.3.54，无需再重启。
 
+### 14.212 插件 0.3.55：空会话重新下发，App 与电脑端项目/会话数一致（2026-12-29）
+
+用户 2026-12-29 21:56 截图（App「6 个项目，26 个对话」，default-workspace 显示
+9 个对话）：「app和电脑端的又不同步了」。
+
+**确认是 bug。** 电脑端 `default-workspace` 实际是 **10 个可见会话**，其中
+`session-c12d7e8e-…` 是 `blank: true` 的空新会话（桌面放在该工作区最前，
+`desktop-view.json` 的 `sessionOrderByAccount` 也把它排在第一位）；App 只显示
+9 个。根因是插件 `bridge.listSessions()` 从 0.3.17 起把 `blank` 行直接过滤掉了。
+当时过滤是因为 App 的「新建会话」每次点击都会在宿主先建一条真空会话；现在
+App 已经改成**第一条消息才创建会话**（见 `sessions.tsx` 的 `createSession()`），
+旧原因不存在了，继续过滤只会让 App 和桌面永远差一条空会话。
+
+修法：
+
+- `plugin/src/dsh/bridge.mjs`：`listSessions()` 不再过滤 `blank`，空会话照常下发；
+  App 的 `scheduleAutoFollow()` / `archiveDownloadProject()` 仍然跳过 `blank`，
+  所以不会把空会话当档案下载。
+- `plugin/test/bridge-list.test.mjs`：改为断言新鲜/旧的 blank 行都进入手机列表。
+- App 的 `desktop-order.ts` 本来就有 blank 占位排最前的 `sectionMembers()`，
+  不需要改 App；App 版本仍为 0.5.47。
+
+验证：插件 **281/281**、`node test/run-all.mjs` 通过；App 无改动（仍 0.5.47，
+上次 824/824）。本机 profile 已换成 0.3.55（上一版备份
+`.dsh-remote-harness-0.3.54.bak`），但**运行中的插件仍是 0.3.54**：
+重启 DSH 后才会加载 0.3.55 并让空会话出现在 App 上。
+
+版本：插件 **0.3.55**；`dsh-remote-harness-0.3.55.tgz`，213,083 B，SHA-256
+`AC74143321F7A38DC20CFA56DDEBE70712E59ED98788102682B448B9B6BD8270`。
+App **0.5.47**（未改）：`dsh-remote-0.5.47.apk`，76,051,546 B，SHA-256
+`F776F60AE5C83D238C23C024A08765A2FDD6FC2969FFA9520C6099CD81B01F26`。
+
+### 14.213 App 0.5.48：电脑端重启后图片 401 自动重握手；档案取图加超时不再堵住追更（2026-12-29）
+
+用户 2026-12-29 22:01 截图：会话里自己发的图片显示「图片暂不可用，点按重试」，
+同时项目里「新功能：反馈问题入口」显示「有新内容 · 2.9 MB · 运行中」却一直不追更。
+「最近总是出现」。
+
+**根因（两个现象同一条图片/blob 链路）**
+
+1. 电脑端 DSH 在 21:55:31 重启（进程 StartTime 可证），插件内存里的 E2E 会话随之
+   失效。普通 REST 请求走 `send()` 遇到 401 会自动清会话并重新握手；但图片/文件
+   走的 `RemoteClient.fetchBlob()` 没有这一步，拿到 401 直接返回失败 —— 图片就一直
+   「暂不可用」，直到某个普通请求碰巧重新握手。
+2. 档案追更（`appendArchiveEventBatch`）在写事件前要先取正文里的图片
+   (`fetchArchiveImages`)。这个取图没有单张超时；一旦 blob 请求卡住（重启后旧连接、
+   隧道切换、弱网），这条会话的追加链就永远等在那张图上，后面的新内容全部不落盘，
+   界面一直显示「有新内容」。
+
+**修法**
+
+- `lib/client.ts`：`fetchBlob()` 遇到 401 时清掉旧 E2E 会话、调用 `ensureSecure()`
+  重新握手，再用新会话重试一次（`reliability.test.mjs` 新增用例：第一次 401、
+  第二次新会话成功解密出 `hello`）。
+- `lib/archive-images.ts`：`fetchArchiveImages()` 新增 `readTimeoutMs`（默认 15 秒），
+  单张图超时按「没有这张图」跳过，整批继续写；新增卡死图片不阻塞其它图片的用例。
+- 图片 UI 本身的 20 秒超时/重试（0.5.38）保留；现在 blob 401 也能自愈。
+
+验证：App **826/826**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.55，
+profile 已装，运行中的插件仍是 0.3.54，需重启 DSH 才加载 0.3.55）。
+
+版本：App **0.5.48**（versionCode **259**）；APK `dsh-remote-0.5.48.apk`，
+76,055,642 B，SHA-256
+`00F00FE73BCC34373BAD2B21D0E73BFDE03CEC8DFBA0FB2A3D50DA69907AB396`。
+插件 **0.3.55**（未改）：`dsh-remote-harness-0.3.55.tgz`，213,083 B，SHA-256
+`AC74143321F7A38DC20CFA56DDEBE70712E59ED98788102682B448B9B6BD8270`。
+
+### 14.214 插件 0.3.56：适配 DSH 0.4 的 workspaceFiles（文件下载 500）；增加 API 兼容检查（2026-12-29）
+
+用户 2026-12-29 反馈：DSH 在 21:00 左右更新过；App 保存文件报「下载失败：服务器返回 HTTP 500」，
+并问插件是否没适配 DSH 更新、以后能否跟着适配。
+
+**确认是 DSH 0.4.0-rc.2 的破坏性 API 变更，插件 0.3.55 没适配。**
+
+- DSH 0.3：`workspaceFiles.read/stat/readBytes(scope {sessionId, workspaceRoot}, path)`
+- DSH 0.4：`workspaceFiles.read/stat/readBytes(scope {sessionId, roots}, location {path, hostId})`，
+  并通过 `workspaceFiles.scopeOf(sessionId)` 解析 scope。
+- 插件旧代码仍传 `{sessionId, workspaceRoot}` 和字符串路径，DSH 0.4 内部访问
+  `location.path`/`scope.roots` 时抛错，`/v1/e2e/blob` 的会话文件分支变成 500。
+  附件图片走的是磁盘读文件，不经过 `workspaceFiles`，所以图片附件仍能 200；
+  这解释了「连接正常、图片有时能看、但保存 APK/文件 500」。
+
+**用临时配对设备实测（已撤销）**：
+
+- `/v1/sessions` 返回 49 条，default-workspace 10 条，空会话
+  `session-c12d7e8e-…` 在列表里（插件 0.3.55 的列表数据是对的）。
+- 附件图片 blob：局域网和公网都 **200 / 346540 B**。
+- 会话文件 blob（`dsh-remote-harness-0.3.55.tgz`、`dsh-remote-0.5.48.apk`）：都是 **500**。
+
+修法：
+
+- `plugin/src/dsh/bridge.mjs` 的 `readFile()`：检测 `workspaceFiles.scopeOf`。
+  有 `scopeOf`（DSH 0.4+）就用它解析 `{sessionId, roots}`，并把 `{path}`（exec-host 时带
+  `hostId`）作为 location；没有（旧 DSH）继续用旧的 `{sessionId,workspaceRoot}` + 字符串路径。
+- `checkCompatibility()` 增加 `workspaceFiles` 形状（`scopeOf` / `legacy`）和
+  `read/readBytes/stat` 缺失检查；以后 DSH 再改名/改结构，`/v1/health` 和插件日志会报出
+  具体哪个 API 不兼容，而不是只给一个 500。
+- 测试：`workspace-files.test.mjs` 新增 DSH 0.4 scopeOf/location 用例和兼容报告用例。
+
+**关于「以后 DSH 更新也能适配」**：不能保证任意破坏性改版都零修改自动适配，但现在已经
+不再写死 scope/location 结构：优先用 DSH 自己的 `scopeOf()`，保留旧版回退，并在启动时做
+能力探测；DSH 再改 API 时会先明确报出哪个接口变了，插件按报错补一个适配分支即可。
+
+验证：插件 **283/283**、`node test/run-all.mjs` 通过；App 无改动（仍 0.5.48，上次 826/826）。
+本机 profile 已装 0.3.56（上一版备份 `.dsh-remote-harness-0.3.55.bak`），
+**运行中的插件仍是 0.3.55，需要再重启 DSH 一次**。
+
+版本：插件 **0.3.56**；`dsh-remote-harness-0.3.56.tgz`，213,497 B，SHA-256
+`F7E509B2E72D8488842FD247A411708D9F492934FD727F6080E419DDD58A27B7`。
+App **0.5.48**（未改）：`dsh-remote-0.5.48.apk`，76,055,642 B，SHA-256
+`00F00FE73BCC34373BAD2B21D0E73BFDE03CEC8DFBA0FB2A3D50DA69907AB396`。
+
+### 14.215 App 0.5.49：会话列表回到前台时重新拉取（修复重启 DSH 后仍显示旧列表）（2026-12-29）
+
+用户 2026-12-29 重启 DSH 后仍看到 26 个对话。用临时配对设备直接调插件 0.3.55：
+`/v1/sessions` 返回 49 条，default-workspace **10 条**，空会话
+`session-c12d7e8e-…` 在列表里——插件数据已经正确，问题在 App 侧。
+
+**根因**：`sessions.tsx` 原来只在 `connection.status` 变成 `connected` 时刷新
+会话目录。用户从对话页返回列表时连接一直连着，`useEffect` 不会重跑；而
+`useFocusEffect` 当时只刷新草稿，没有刷新会话/提示，所以列表一直停留在
+重启 DSH 之前的 26 条。
+
+修法：把「刷新会话目录 + 提示」移进 `useFocusEffect`，每次列表重新获得焦点都
+重新拉取（连接已连上时）；草稿仍照旧刷新。去掉原来只依赖连接状态的 effect，
+避免同一时机重复请求。新增 `sessions-focus.test.mjs` 锁住这个行为。
+
+验证：App **827/827**、`tsc --noEmit`、`expo lint` 通过；插件无改动（仍 0.3.56，
+283/283）。运行中的插件仍是 0.3.55，需再重启 DSH 才加载 0.3.56。
+
+版本：App **0.5.49**（versionCode **260**）；APK `dsh-remote-0.5.49.apk`，
+76,055,642 B，SHA-256
+`B746CAFCD55205429BDEBAA864D24F04744E84FC310C87FB9C687862A3C4867D`。
+插件 **0.3.56**（未改）：`dsh-remote-harness-0.3.56.tgz`，213,497 B，SHA-256
+`F7E509B2E72D8488842FD247A411708D9F492934FD727F6080E419DDD58A27B7`。
+
+### 14.216 App 0.5.50 + 插件 0.3.57：恢复过滤空会话，不再把空草稿当对话显示（2026-12-29）
+
+用户 2026-12-29 22:32 截图：App 变成「7 个项目，32 个对话」，`未分组` 里出现
+4 条「未命名对话」，default-workspace 顶部也有一条「未命名对话」；用户明确说
+「这些未命名对话都是空对话」，并认为会话排序没有修好。
+
+**根因**：0.3.55/0.3.56 为了让 App 和电脑端数量一致，把 `blank: true` 的空草稿
+也下发了。桌面把空草稿当「新建会话」占位放在最前，但它们不是真实对话；App
+显示出来就变成了一堆空「未命名对话」，还把真实会话挤到下面。
+
+修法：
+
+- 插件 `listSessions()` 恢复 `.filter((row) => row.blank !== true)`；空草稿只在
+  电脑端作为占位，不下发手机。
+- App `readSessionCatalog()` 也防御性过滤 `row.blank === true`：即使连的是旧插件
+  （0.3.55/0.3.56）或其它客户端，也不会再把空会话带进列表。
+- 真实会话的顺序没有改：default-workspace 的桌面手动顺序
+  （WorkBuddy网关管理 → PotatoVN → 模拟软件 → AudioRelay → 三套课程 → 开机首次黑屏
+  → B站合集 → B站分P → WeFlow）与 App 一致；之前多出来的只是空草稿。
+
+验证：App **828/828**、`tsc --noEmit`、`expo lint` 通过；插件 **283/283**。
+本机 profile 已装 0.3.57（上一版备份 `.dsh-remote-harness-0.3.56.bak`），
+运行中的插件仍是 0.3.56，需重启 DSH 加载 0.3.57。
+
+版本：App **0.5.50**（versionCode **261**）；APK `dsh-remote-0.5.50.apk`，
+76,055,642 B，SHA-256
+`E3950C3DC8DD781B0B48E7F05AF45F591E50546F0D8E82FEB0D34E44C6124E62`。
+插件 **0.3.57**；`dsh-remote-harness-0.3.57.tgz`，213,459 B，SHA-256
+`27820226B6F4708B8E5A4CCBF46B383884298BE1C2786D685DAFB5924537EAA8`。
+
+### 14.217 App 0.5.51 + 插件 0.3.58：项目顺序按桌面工作区顺序；桌面改序实时推送；档案追更合并写入（2026-12-29）
+
+用户 2026-12-29 22:43 反馈：会话顺序仍然不对，要求直接和电脑端核对；同时
+「检测到新内容但是下载不及时」一直存在，要求根治。
+
+**① 项目顺序不对（根因：DSH 0.4 去掉了 Workspace.path）。**
+
+用临时配对设备直接调插件：`/v1/sessions` 的 `workspaces` 返回 **[]**，但
+`items` 仍有 `workspaceId`/`workspaceTitle`。DSH 0.4 的 `Workspace` 实体只有
+`defaultEnvironmentId`，不再有 `path`；插件的 `listWorkspaces()` 取
+`workspace.path` 得到 undefined，`service.listSessions()` 过滤 `typeof path === 'string'`
+时把 6 个工作区全部丢掉。App 收到 `workspaces: []`，`groupSessionProjects()` 只能
+按最近活动排序，所以项目顺序和电脑端（registry 的 workspaceIds 顺序）不一致。
+
+修法：`bridge.listWorkspaces()` 在 `workspace.path` 缺失时用
+`registry.environments.mainDirectory(workspace.defaultEnvironmentId)` 取目录
+（DSH 0.4 的公开环境存储）；旧版 DSH 仍用 `workspace.path`。插件按 registry
+顺序返回 6 个工作区，App 的项目卡片顺序恢复成电脑端顺序。
+
+**② 桌面端改排序后 App 不实时更新。**
+
+`/dsh-remote/view` 以前只写 `desktop-view.json`，App 只有回到列表/重连才重新
+拉取。现在插件在该路由保存后 `hub.broadcast("desktop.view", saved)`；App 的
+`RemoteClient` 新增 `desktopView` 事件，store 合并进 `desktopView`，列表立即按
+新顺序重排（保留已有的 pinnedSessionIds）。
+
+**③ 有新内容但下载不及时（根因：每个 SSE event 单独落盘）。**
+
+`appendArchiveEvents()` 以前每个事件都排队执行一次 `appendArchiveEventBatch()`：
+每次 `loadArchives()` 读索引、写 JSONL、再 `persist()` 写索引。长回合每秒几十个
+事件时，追加队列越排越长，角标先亮、档案很晚才追上。
+
+修法：新增 40ms 合并窗口（`archiveAppendPending`），窗口内的事件合成一批，
+仍由 `archiveAppendChains` 保证顺序；每批只读一次索引、写一次文件、写一次索引。
+回归测试：50 个实时事件只产生 ≤5 次文件写，`lastSeq` 到 51。
+
+验证：App **829/829**、`tsc --noEmit`、`expo lint` 通过；插件 **284/284**。
+本机 profile 已装 0.3.58（上一版备份 `.dsh-remote-harness-0.3.57.bak`），
+运行中的插件仍是 0.3.57，需重启 DSH 加载 0.3.58。
+
+版本：App **0.5.51**（versionCode **262**）；APK `dsh-remote-0.5.51.apk`，
+76,055,642 B，SHA-256
+`68DACF5E83C8641A876DE75ACA15F74B600EA355F03D7BFCD563CA9135FFAB78`。
+插件 **0.3.58**；`dsh-remote-harness-0.3.58.tgz`，213,647 B，SHA-256
+`8B06BE9B1AB5B462671CB77265A85566891C3D9464F4EBBA5C4AA734B64F8802`。
+
+### 14.218 App 0.5.52：不再用档案种子显示已释放的「文件改动」卡（2026-12-29）
+
+用户 2026-12-29 23:14 截图：会话最下面「已完成」下出现「文件改动 / 此历史改动快照
+已在桌面释放，无法还原当时的文件差异」，刚进会话有，过一会儿又消失。
+
+**根因**：`workspace/changes` 是桌面端一轮结束时记录的文件改动摘要引用。桌面会释放
+历史改动快照；App 进会话时先用本地离线档案铺第一屏，档案里还留着这条事件，于是
+`WorkspaceChanges` 先渲染卡片并向宿主查摘要（返回 `unavailable`）。随后宿主快照/
+历史到达，档案种子里的这条事件不再属于当前 transcript，卡片又消失——所以看到
+「有一下又没了」。
+
+修法：
+
+- `store.ts` 的 `seedArchiveEvents()` 过滤 `workspace/changes`：档案种子不再制造
+  已释放的改动卡；当前是否显示改动，以宿主历史为准。
+- `session/[id].tsx` 的离线档案回放同样过滤 `workspace/changes`。
+- `WorkspaceChanges` 在 summary 未加载或 `unavailable` 时返回 null；错误仍显示
+  重试按钮。只有宿主给出可用 summary 时才显示文件改动卡。
+- 新增 `workspace-changes.test.mjs` 锁住种子过滤和不可用卡片隐藏。
+
+验证：App **831/831**、`tsc --noEmit`、`expo lint` 通过；插件无改动，运行中的
+**0.3.58**（DSH 0.4.0-rc.2，`workspaceFiles: scopeOf`）。
+
+版本：App **0.5.52**（versionCode **263**）；APK `dsh-remote-0.5.52.apk`，
+76,055,642 B，SHA-256
+`EB9E96FE9AFAC32182DD522BAFF3CD5788F27D1177B00EBD3744F57330CA6A8F`。
+插件 **0.3.58**（未改）：`dsh-remote-harness-0.3.58.tgz`，213,647 B，SHA-256
+`8B06BE9B1AB5B462671CB77265A85566891C3D9464F4EBBA5C4AA734B64F8802`。
+
+### 14.219 App 0.5.53：复用档案里的图片字节；只剩已释放改动的「已完成」块不再显示（2026-12-29）
+
+用户 2026-12-29 反馈两件事：
+① 同一张已经下载过的图片，在会话出现新内容后有时显示加载失败，新内容下载完又好了；
+② 会话末尾仍有一条「已完成」，展开后是空的（上一版只是把里面的文件改动卡片藏了）。
+
+**① 图片加载失败与新内容追更阻塞。**
+
+- 在线转录里的图片只有 `attachmentId` 引用，显示时总要重新走 `/v1/attachments/`；
+  之前下载进离线档案的图片虽然已有 base64 字节，但显示链路从不复用它。
+- 档案追更在每条事件前都会 `archiveImageResolver()` 取图；新消息再次引用旧附件时，
+  `archiveImageIds()` 仍把它当新图重新下载，慢/失败时会拖住整条追加链。
+
+修法：
+
+- `archive-format.ts` 新增 `archiveInlineImages()`：从档案事件里取出已经内联的
+  图片字节（attachmentId -> {data, mediaType}）。
+- 新增 `archive-image-cache.ts` / `archive-image-hooks.ts`：按 attachmentId 缓存
+  已下载的图片字节（最多 64 张），`useArchiveImage()` 在用户消息和助手图片里
+  优先显示这份字节；没取到时才走 `/v1/attachments/`。
+- `store.ts`：`seedArchiveEvents()`、`appendArchiveEventBatch()` 和 `use-archive.ts`
+  都把读到的档案图片放进缓存；`archiveImageResolver()` 预先装入已知图片，
+  `fetchArchiveImages()` 命中后直接跳过网络请求，新写入的图片也顺手缓存。
+- 打开会话时如档案存在但不能铺第一屏（有新内容/时间缺失），后台只读一次该档案的
+  图片缓存（≤32 MB），不显示旧事件。
+
+**② 只剩「文件改动」的活动块。**
+
+- 上一版把 `workspace/changes` 从档案种子与离线回放中过滤掉，并让不可用的
+  `WorkspaceChanges` 返回 null；但如果一轮活动只有 changes 成员，`ActivityGroup`
+  仍会画出「已完成」，展开为空。
+- 新增 `workspace-changes-state.ts`：记录每轮改动摘要的可用性并缓存摘要；
+  `ActivityGroup` 里的 `ChangesProbe` 负责加载摘要，只有 `available` 的 changes
+  成员才留在活动块里；整个活动块没有可见成员时返回 null（同时仍渲染 probe 以
+  完成查询）。摘要不可用（桌面已释放）→ 「已完成」整条隐藏；可用 → 正常显示
+  文件改动卡。
+- `WorkspaceChanges` 复用缓存的摘要，不重复请求；报错仍显示重试入口。
+
+验证：App **834/834**、`tsc --noEmit`、`expo lint` 通过；插件无改动（运行中的仍是 0.3.58）。
+
+版本：App **0.5.53**（versionCode **264**）；APK `dsh-remote-0.5.53.apk`，
+76,063,834 B，SHA-256
+`74D484B91607A6C433DB3D4EF3D506F79D9C049253AFCC3E5EAA97B23D07F878`。
+插件 **0.3.58**（未改）：`dsh-remote-harness-0.3.58.tgz`，213,647 B，SHA-256
+`8B06BE9B1AB5B462671CB77265A85566891C3D9464F4EBBA5C4AA734B64F8802`。
+
 ## 15. 已知限制
 
 - 中断后重试仍失败时，App 只重试 3 次；缓存里的 `dsh-download-part-*` 会留着等同一 URL 再续（目前没有按时间清理）。

@@ -9,7 +9,8 @@
 import { useEffect, useState } from 'react';
 
 import { readArchive } from './archives';
-import type { ArchiveEntry } from './archive-format';
+import { archiveInlineImages, type ArchiveEntry } from './archive-format';
+import { cacheArchiveImages } from './archive-image-cache';
 import type { SessionEvent } from './types';
 
 export type ArchiveReadState =
@@ -49,6 +50,7 @@ export function useArchive(
     void readArchive(sessionId)
       .then((loaded) => {
         if (!alive) return;
+        if (loaded !== null) cacheArchiveImages(archiveInlineImages(loaded.events));
         setSettled({
           key,
           state:

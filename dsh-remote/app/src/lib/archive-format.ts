@@ -458,6 +458,37 @@ export function archiveImageIds(events: readonly unknown[] | null | undefined): 
 }
 
 /**
+ * 这批事件里已经内联的图片字节（attachmentId -> data）。
+ *
+ * 只用于档案里已经下载过的图：同一条附件以后再次出现在新消息里时，优先复用
+ * 这份字节，不再向宿主重复请求；宿主暂时取不到图也不会阻塞新内容追更。
+ */
+export function archiveInlineImages(events: readonly unknown[] | null | undefined): ArchiveImageMap {
+  if (!Array.isArray(events)) return {};
+  const out: Record<string, ArchiveImageData> = {};
+  for (const event of events) {
+    const trimmed = trimEventForArchive(event);
+    if (trimmed === null) continue;
+    for (const raw of archivedContent(trimmed)) {
+      const block = asRecord(raw);
+      if (block === undefined) continue;
+      const type = typeof block.type === 'string' ? block.type : '';
+      if (!IMAGE_BLOCK_TYPES.has(type)) continue;
+      const id = imageAttachmentId(block);
+      if (id === undefined) continue;
+      const direct = typeof block.data === 'string' && block.data.length > 0 ? block.data : undefined;
+      const source = asRecord(block.source);
+      const fromSource = typeof source?.data === 'string' && source.data.length > 0 ? source.data : undefined;
+      const data = direct ?? fromSource;
+      if (data === undefined) continue;
+      const mediaType = knownImageMediaType(block);
+      out[id] = { data, ...(mediaType === undefined ? {} : { mediaType }) };
+    }
+  }
+  return out;
+}
+
+/**
  * 事件 -> 可写盘的副本：先砍掉看不见的部分（见 trimEventForArchive），再做脱敏 ——
  * 图片本体保留、内联 base64 丢掉、文件换成 `[文件] 名字`。
  *

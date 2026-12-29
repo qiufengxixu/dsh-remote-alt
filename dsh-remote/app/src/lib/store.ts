@@ -64,6 +64,7 @@ import { shouldSeedArchive } from './archive-seed';
 import {
   archiveFollowSweepIds,
   archiveImageIds,
+  archiveInlineImages,
   archiveNeedsIncrement,
   archiveTruncationLifted,
   formatArchiveBytes,
@@ -77,6 +78,7 @@ import {
   type ArchiveLine,
   type ArchiveMode,
 } from './archive-format';
+import { cacheArchiveImages, getArchiveImages } from './archive-image-cache';
 import { attachmentReader, fetchArchiveImages, type AttachmentReader } from './archive-images';
 import {
   appendArchiveEntries,
@@ -1118,7 +1120,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     const loaded = await readArchive(sessionId, { includeLive: false }).catch(() => null);
     if (loaded === null || loaded.events.length === 0) return;
     if (client !== active || generation !== sessionGeneration) return;
-    const seeded = loaded.events;
+    // workspace/changes 是「历史改动快照」的引用，桌面可能已经释放；离线档案
+    // 里留着它只会在刚进会话时闪一下，等宿主快照到达后又消失。只从宿主拿
+    // 当前还能解释的改动，不让档案种子制造假卡片（2026-12-29）。
+    const seeded = loaded.events.filter((event) => event.type !== 'workspace/changes');
+    // 档案里已经内联过的图片字节：实时转录再次引用同一附件时可直接显示。
+    cacheArchiveImages(archiveInlineImages(loaded.events));
     set((state) => {
       // 换了一条对话，或者宿主的快照已经先到了（快路径）：以宿主为准，不用再垫。
       if (state.current.sessionId !== sessionId || state.current.loading !== true) return {};
@@ -1132,6 +1139,25 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         },
       };
     });
+  }
+
+  /**
+   * 进会话时如果档案存在但不能用来铺第一屏（有新内容 / 缺时间戳），仍然
+   * 在后台把档案里已下载过的图片字节读进内存缓存，供在线转录兜底显示。
+   * 每个会话每次进程只读一次；太大的档案跳过，避免读 30 MB+ 的 JSONL。
+   */
+  const primedArchiveImages = new Set<string>();
+  const ARCHIVE_IMAGE_PRIME_MAX_BYTES = 32 * 1024 * 1024;
+  function primeArchiveImageCache(sessionId: string): void {
+    if (primedArchiveImages.has(sessionId)) return;
+    primedArchiveImages.add(sessionId);
+    void loadArchives().then(async (index) => {
+      const entry = index[sessionId];
+      if (entry === undefined || (entry.bytes ?? 0) > ARCHIVE_IMAGE_PRIME_MAX_BYTES) return;
+      const loaded = await readArchive(sessionId, { includeLive: false }).catch(() => null);
+      if (loaded === null) return;
+      cacheArchiveImages(archiveInlineImages(loaded.events));
+    }).catch(() => undefined);
   }
 
   /**
@@ -2429,10 +2455,18 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       const token = getActiveToken();
       if (!baseUrl || token === null) return {};
       reader ??= attachmentReader({ baseUrl, token });
-      return fetchArchiveImages(ids, reader, {
-        cache,
+      // 已下载过的附件字节（例如用户之前发过的同一张图）直接复用：
+      // 不重新向电脑端下载，也不会因为这次取图慢而阻塞新内容追更。
+      const known = new Map(cache);
+      for (const [id, image] of getArchiveImages(ids)) {
+        if (!known.has(id)) known.set(id, image);
+      }
+      const found = await fetchArchiveImages(ids, reader, {
+        cache: known,
         ...(signal === undefined ? {} : { signal }),
       });
+      cacheArchiveImages(found);
+      return found;
     };
   }
 
@@ -2576,20 +2610,54 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
    * 的追加按到达顺序排队：取图也在队里，档案顺序才和事件顺序一致。
    */
   const archiveAppendChains = new Map<string, Promise<void>>();
+  interface ArchiveAppendPending {
+    events: unknown[];
+    waiters: (() => void)[];
+    timer: ReturnType<typeof setTimeout> | undefined;
+  }
+  const archiveAppendPending = new Map<string, ArchiveAppendPending>();
+  /**
+   * 合并 40ms 内到达的实时事件再落盘。以前每个 SSE event 都单独读索引、
+   * 写文件、写索引，长回合每秒几十个事件时追加队列越排越长，角标一直
+   * 显示「有新内容」。合并后一次写入一批，顺序仍由 archiveAppendChains 保证。
+   */
+  const ARCHIVE_APPEND_BATCH_MS = 40;
 
   function appendArchiveEvents(sessionId: string, events: readonly unknown[]): Promise<void> {
-    const previous = archiveAppendChains.get(sessionId) ?? Promise.resolve();
-    const run = previous.then(
-      () => appendArchiveEventBatch(sessionId, events),
-      () => appendArchiveEventBatch(sessionId, events),
-    );
-    const tail = run.then(() => undefined, () => undefined);
-    archiveAppendChains.set(sessionId, tail);
-    void tail.then(() => {
-      // 队列空了就把键删掉，别给每条会话留一条永远的 promise。
-      if (archiveAppendChains.get(sessionId) === tail) archiveAppendChains.delete(sessionId);
-    });
-    return run;
+    if (events.length === 0) return Promise.resolve();
+    let pending = archiveAppendPending.get(sessionId);
+    if (pending === undefined) {
+      pending = { events: [], waiters: [], timer: undefined };
+      archiveAppendPending.set(sessionId, pending);
+    }
+    const queue = pending;
+    queue.events.push(...events);
+    const done = new Promise<void>((resolve) => queue.waiters.push(resolve));
+    if (queue.timer === undefined) {
+      queue.timer = setTimeout(() => {
+        queue.timer = undefined;
+        const batch = queue.events.splice(0);
+        const waiters = queue.waiters.splice(0);
+        if (queue.events.length === 0 && queue.waiters.length === 0) archiveAppendPending.delete(sessionId);
+        const previous = archiveAppendChains.get(sessionId) ?? Promise.resolve();
+        const run = previous.then(
+          () => appendArchiveEventBatch(sessionId, batch),
+          () => appendArchiveEventBatch(sessionId, batch),
+        );
+        const tail = run.then(() => undefined, () => undefined);
+        archiveAppendChains.set(sessionId, tail);
+        void tail.then(() => {
+          // 队列空了就把键删掉，别给每条会话留一条永远的 promise。
+          if (archiveAppendChains.get(sessionId) === tail) archiveAppendChains.delete(sessionId);
+        });
+        void run.then(
+          () => { for (const resolve of waiters) resolve(); },
+          () => { for (const resolve of waiters) resolve(); },
+        );
+      }, ARCHIVE_APPEND_BATCH_MS);
+      (queue.timer as unknown as { unref?: () => void }).unref?.();
+    }
+    return done;
   }
 
   /* ---------------------------------------- 正在输出：旁路文件 + 后台追更订阅 */
@@ -2802,6 +2870,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     if (archiveWrites.has(sessionId)) return;
     const fresh = newArchiveEvents(entry.lastSeq, events);
     if (fresh.length === 0) return;
+    cacheArchiveImages(archiveInlineImages(fresh));
     // 实时追加也会带新图（自己在手机上发的截图、助手生成的图）：同一批事件只取一次。
     const images = await archiveImageResolver(new Map())(fresh);
     // 取图期间切了电脑：这一批属于上一台，不能写进当前这台。
@@ -3434,6 +3503,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         reconcileArchiveLiveFollows();
       }),
     );
+
+    offs.push(next.on('desktopView', (view) => {
+      set((state) => ({
+        desktopView: { ...(state.desktopView ?? {}), ...view },
+      }));
+    }));
 
     offs.push(next.on('approval', (approval) => stageApproval(approval)));
     offs.push(
@@ -4315,6 +4390,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         currentHostId: get().host?.hostId,
       });
       const seedTask = seedArchiveEvents(active, id, generation, row?.updatedAt);
+      if (archive !== undefined && !archiveFresh) primeArchiveImageCache(id);
       // 本地档案已经确认是最新的：先让它把整段历史铺好，再向电脑要一个
       // 只带最新消息的小快照（订阅仍然是实时的）。否则电脑默认会按
       // 60 条消息 + 一整轮窗口回一个 2-5 MB 的快照，进对话先冻一下。

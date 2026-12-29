@@ -153,6 +153,11 @@ export interface FetchArchiveImagesOptions {
   concurrency?: number;
   /** 用户取消（对象身份不变，调用方直接改 .cancelled）。 */
   signal?: { cancelled: boolean };
+  /**
+   * 单张图最多等多久。档案追更是串行链：一张图卡住会把它后面所有新内容都堵住，
+   * 所以超时就当这张图没有字节，先让档案继续写（0.5.48）。
+   */
+  readTimeoutMs?: number;
   /** 这一次下载已经取到的图；命中就不重下，取到的也写回去。 */
   cache?: Map<string, ArchiveImageData>;
   /** 每取完一张报一次（进度条用；不做任何状态更新）。 */
@@ -189,6 +194,7 @@ export async function fetchArchiveImages(
 
   const requested = Math.round(options.concurrency ?? IMAGE_CONCURRENCY);
   const concurrency = Math.max(1, Math.min(8, Number.isFinite(requested) && requested > 0 ? requested : IMAGE_CONCURRENCY));
+  const readTimeoutMs = options.readTimeoutMs ?? 15_000;
   let cursor = 0;
   let done = 0;
   const worker = async (): Promise<void> => {
@@ -199,7 +205,7 @@ export async function fetchArchiveImages(
       const id = pending[index];
       if (id === undefined) return;
       try {
-        const stored = await read(id);
+        const stored = await readWithTimeout(read, id, readTimeoutMs);
         if (stored !== null && typeof stored.data === 'string' && stored.data.length > 0) {
           const entry: ArchiveImageData = {
             data: stored.data,
@@ -219,4 +225,35 @@ export async function fetchArchiveImages(
   for (let index = 0; index < Math.min(concurrency, pending.length); index += 1) workers.push(worker());
   await Promise.all(workers);
   return result;
+}
+
+/** 单张图读取超时：返回 null，别让一个挂住的下载卡死整条档案链。 */
+function readWithTimeout(
+  read: AttachmentReader,
+  id: string,
+  timeoutMs: number,
+): Promise<ArchiveImageData | null> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    read(id).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }

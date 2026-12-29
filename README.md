@@ -133,8 +133,6 @@ npm --prefix dsh-remote/app test
 ## 仓库说明
 
 - 仓库只保存源码与文档：`node_modules`、`.build`、`dist`、`*.apk`、`*.tgz`、备份目录与缓存都已通过 `.gitignore` 排除。
-- 安装包计划通过 GitHub Releases 发布，避免每次发版都把仓库变大。
-- 发布新版本：把新构建的 `dsh-remote-<版本>.apk` 和 `dsh-remote-harness-<版本>.tgz` 放到项目根目录后，运行 `node dsh-remote/tools/dev/publish-release.mjs`——会自动识别最新版本、生成 `SHA256SUMS.txt`，创建或更新对应的 GitHub Release 并上传附件（加 `--dry-run` 可先预览）。
 - 文档中的邮箱、电脑用户名、内网/Tailscale 地址与设备名已替换为占位符；含旧二维码/配对码的验证截图未纳入仓库。
 
 ## 致谢与许可

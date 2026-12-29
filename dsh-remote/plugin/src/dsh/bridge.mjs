@@ -445,12 +445,25 @@ export class DshBridge {
       add('models.catalog', 'error',
         'DSH 模型目录接口不存在：modelController.catalog() 与 sessionController.modelCatalog() 都没有；模型列表和选择会失败，需要更新 dsh-remote 插件');
     }
+    const files = safe(() => this.ctx.get('workspaceFiles'), undefined);
+    const workspaceFiles = files === undefined
+      ? null
+      : typeof files.scopeOf === 'function' ? 'scopeOf' : 'legacy';
+    if (files !== undefined) {
+      for (const name of ['read', 'readBytes', 'stat']) {
+        if (typeof files[name] !== 'function') {
+          add('workspaceFiles.' + name, 'error',
+            'DSH workspaceFiles.' + name + '() 不存在或被改名；文件下载/预览会返回 500，需要更新 dsh-remote 插件');
+        }
+      }
+    }
     return {
       ok: !issues.some((issue) => issue.severity === 'error'),
       dshVersion: detectDshVersion() ?? null,
       modelCatalog: newModelCatalog
         ? 'modelController.catalog'
         : oldModelCatalog ? 'sessionController.modelCatalog' : null,
+      workspaceFiles,
       issues
     };
   }
@@ -529,12 +542,23 @@ export class DshBridge {
     if (!registry || typeof registry.list !== 'function') return undefined;
     const archived = this.archivedSessionIds();
     // Snapshot membership once: entity getters can consult persisted headers.
-    return registry.list().map((workspace) => ({
-      id: workspace.id, title: workspace.title, path: workspace.path,
-      sessionIds: includeArchived
-        ? [...workspace.sessionIds]
-        : [...workspace.sessionIds].filter((id) => !archived.has(String(id)))
-    }));
+    return registry.list().map((workspace) => {
+      // DSH 0.4 removed Workspace.path: the directory now lives in the
+      // Workspace's default environment. DSH 0.3 still has the plain field.
+      let path = typeof workspace.path === "string" && workspace.path.length > 0 ? workspace.path : undefined;
+      if (path === undefined) {
+        const environments = safe(() => registry.environments, undefined);
+        if (environments && typeof environments.mainDirectory === "function") {
+          path = safe(() => environments.mainDirectory(workspace.defaultEnvironmentId), undefined);
+        }
+      }
+      return {
+        id: workspace.id, title: workspace.title, path,
+        sessionIds: includeArchived
+          ? [...workspace.sessionIds]
+          : [...workspace.sessionIds].filter((id) => !archived.has(String(id)))
+      };
+    });
   }
 
   mapRow(row, workspaces = this.listWorkspaces(), archived = this.archivedSessionIds(), pinned = this.pinnedSessionIds()) {
@@ -571,10 +595,9 @@ export class DshBridge {
     const rows = Array.isArray(result && result.items) ? result.items : [];
     // The desktop hides archived conversations; the phone list must match it.
     // Subagent rows stay: the app needs them for the "子智能体" view.
-    // Empty drafts are hidden outright. Tapping "新建会话" creates a real DSH
-    // session before anything is typed, and a draft nobody typed into is not a
-    // conversation; keeping them for a day piled 未命名对话 into 未分组 on every
-    // restart. The phone never lists a blank row, the app navigates by id anyway.
+    // Empty drafts are desktop placeholders, not conversations. Sending them
+    // filled the phone with 「未命名对话」 (user 2026-12-29); the App filters them
+    // too, so an older plugin cannot bring the empty rows back.
     const items = rows
       .filter((row) => {
         const isArchived = archived.has(String(row.sessionId));
@@ -793,16 +816,30 @@ export class DshBridge {
     this.assertReadablePath(row, path);
     const files = this.ctx.get('workspaceFiles');
     if (!files) throw bridgeError('feature-unavailable', 'Host does not provide workspace files');
-    const scope = { sessionId, workspaceRoot: row.cwd ?? this.ctx.get("sandboxPolicy")?.workspaceRoot };
     try {
-    // Preserve DSH filesystem access rules instead of using raw node:fs paths.
-    if (format === 'text') return await files.read(scope, path, { offset: 1, limit: Math.min(3000, files.config?.maxLines ?? 3000) }, freshSignal());
-    const stat = await files.stat(scope, path, freshSignal());
-    if ((stat.bytes ?? stat.size) > 256 * 1024 * 1024) throw bridgeError('invalid-argument', 'File exceeds the 256 MB download limit');
-    const result = await files.readBytes(scope, path, {}, freshSignal());
-    const bytes = Buffer.from(result.data);
-    if (bytes.length > 256 * 1024 * 1024) throw bridgeError('invalid-argument', 'File exceeds the 256 MB download limit');
-    return { data: bytes, path: result.absolutePath ?? result.path ?? path };
+      // DSH 0.4 changed workspaceFiles from (scope {sessionId,workspaceRoot}, path)
+      // to (scope {sessionId,roots}, location {path,hostId}). scopeOf() is the
+      // new API's own resolver; older hosts don't have it and keep the old shape.
+      const modern = typeof files.scopeOf === 'function';
+      const scope = modern
+        ? await files.scopeOf(sessionId, freshSignal())
+        : { sessionId, workspaceRoot: row.cwd ?? this.ctx.get("sandboxPolicy")?.workspaceRoot };
+      if (scope === undefined || scope === null) throw bridgeError('not-found', 'Session is not visible');
+      const root = modern && Array.isArray(scope.roots) ? scope.roots[0] : undefined;
+      const hostId = root && root.host && root.host.kind === 'exec-host' && typeof root.host.id === 'string'
+        ? root.host.id
+        : undefined;
+      const location = modern
+        ? { path, ...(hostId === undefined ? {} : { hostId }) }
+        : path;
+      // Preserve DSH filesystem access rules instead of using raw node:fs paths.
+      if (format === 'text') return await files.read(scope, location, { offset: 1, limit: Math.min(3000, files.config?.maxLines ?? 3000) }, freshSignal());
+      const stat = await files.stat(scope, location, freshSignal());
+      if ((stat.bytes ?? stat.size) > 256 * 1024 * 1024) throw bridgeError('invalid-argument', 'File exceeds the 256 MB download limit');
+      const result = await files.readBytes(scope, location, {}, freshSignal());
+      const bytes = Buffer.from(result.data);
+      if (bytes.length > 256 * 1024 * 1024) throw bridgeError('invalid-argument', 'File exceeds the 256 MB download limit');
+      return { data: bytes, path: result.absolutePath ?? result.path ?? path };
     } catch (error) {
       const code = String(error?.code ?? '');
       if (/not-found|ENOENT/.test(code)) throw bridgeError('not-found', '文件不存在或已被移动');

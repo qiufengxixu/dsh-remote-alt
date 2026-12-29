@@ -15,6 +15,7 @@ import {
   archiveBadgeLabel,
   archiveFileName,
   archiveFollowSweepIds,
+  archiveInlineImages,
   archiveFilePath,
   archiveImageIds,
   archiveNeedsIncrement,
@@ -197,6 +198,27 @@ test('archiveImageIds 只挑会进档案的图：正文、去重、已有字节�
   // 坏输入不抛错。
   assert.deepEqual(archiveImageIds(null), []);
   assert.deepEqual(archiveImageIds([]), []);
+});
+
+test('archiveInlineImages only returns bytes already stored in the archive', () => {
+  const inline = attachmentId('c');
+  const events = [
+    {
+      type: 'assistant/message',
+      seq: 1,
+      data: {
+        message: {
+          content: [
+            { type: 'image', attachmentId: inline, mediaType: 'image/png', data: 'QUJD' },
+            { type: 'image', attachmentId: attachmentId('d'), mediaType: 'image/jpeg' },
+          ],
+        },
+      },
+    },
+  ];
+  assert.deepEqual(archiveInlineImages(events), { [inline]: { data: 'QUJD', mediaType: 'image/png' } });
+  assert.deepEqual(archiveInlineImages(null), {});
+  assert.deepEqual(archiveInlineImages([]), {});
 });
 
 test('图片字节内联进 image 块，文件仍然只有一行占位', () => {

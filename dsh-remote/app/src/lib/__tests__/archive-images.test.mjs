@@ -17,6 +17,7 @@ import { test } from 'node:test';
 import { sourceLoader } from './load-source.mjs';
 
 const { attachmentReader, attachmentUrl, fetchArchiveImages, sniffImageMediaType } = sourceLoader()('archive-images');
+const imageCache = sourceLoader()('archive-image-cache');
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAA' + 'A'.repeat(32);
 const JPEG = '/9j/4AAQSkZJRgABAQAAAQ' + 'A'.repeat(32);
@@ -111,6 +112,17 @@ test('单张图取不到只让它没有字节，其它图照常', async () => {
   assert.deepEqual(missing, {});
 });
 
+test('一张图卡住时按超时跳过，不把整批档案堵死', async () => {
+  const stuck = 'sha256:' + 'c'.repeat(64);
+  const read = async (id) => {
+    if (id === stuck) return new Promise(() => {});
+    return { data: PNG, mediaType: 'image/png' };
+  };
+  const images = await fetchArchiveImages([stuck, ID], read, { readTimeoutMs: 20, concurrency: 2 });
+  assert.equal(images[stuck], undefined, '卡住的那张不阻塞整批');
+  assert.equal(images[ID].data, PNG, '其它图照常写入');
+});
+
 test('取消后不再开始新的图（已经取到的留下）', async () => {
   const signal = { cancelled: false };
   const calls = [];
@@ -143,4 +155,18 @@ test('并发有上限，且所有图最后都取到', async () => {
   assert.equal(Object.keys(images).length, 9);
   assert.ok(peak <= 3, 'peak concurrency ' + peak);
   assert.ok(peak >= 2, '应该是真的并发（peak ' + peak + '）');
+});
+
+test('archive image bytes are reused by attachmentId instead of downloading again', () => {
+  imageCache.cacheArchiveImages({ [ID]: { data: PNG, mediaType: 'image/png' } });
+  assert.equal(imageCache.getArchiveImage(ID).data, PNG);
+  const known = imageCache.getArchiveImages([ID, 'sha256:' + 'f'.repeat(64)]);
+  assert.equal(known.get(ID).data, PNG);
+  assert.equal(known.size, 1);
+  assert.equal(
+    imageCache.archiveImageUri(imageCache.getArchiveImage(ID), 'image/jpeg'),
+    'data:image/png;base64,' + PNG,
+  );
+  imageCache.cacheArchiveImages({ [ID]: { data: 'data:image/jpeg;base64,AAAA', mediaType: 'image/jpeg' } });
+  assert.equal(imageCache.archiveImageUri(imageCache.getArchiveImage(ID)), 'data:image/jpeg;base64,AAAA');
 });

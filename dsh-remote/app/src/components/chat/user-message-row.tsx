@@ -8,6 +8,8 @@ import { QuotableMessage } from "./message-actions";
 import type { TranscriptItem } from "../../lib/transcript";
 import { getActiveToken, useRemoteStore } from "../../lib/store";
 import { useSecureImage } from "../../lib/secure-image";
+import { useArchiveImage } from "../../lib/archive-image-hooks";
+import { archiveImageUri } from "../../lib/archive-image-cache";
 import { ImageViewer } from "../common/image-viewer";
 import { formatClock } from "./format";
 
@@ -87,12 +89,16 @@ function UserImage({
   const [viewer, setViewer] = useState(false);
   /** 点「图片暂不可用」重试：+1 让 useSecureImage 重新取一次。 */
   const [retry, setRetry] = useState(0);
+  // 之前已经下载进离线档案的同一张附件：直接复用字节，不再重新取图。
+  const cached = useArchiveImage(image.attachmentId);
+  const cachedUri = archiveImageUri(cached, image.mediaType);
   const remote =
     image.attachmentId && baseUrl
       ? baseUrl.replace(/\/+$/, "") + "/v1/attachments/" + encodeURIComponent(image.attachmentId)
       : undefined;
   const uri =
     (image.data ? (image.data.startsWith('data:') ? image.data : "data:" + (image.mediaType ?? "image/jpeg") + ";base64," + image.data) : undefined) ??
+    cachedUri ??
     resolveImageUrl(image.url, baseUrl) ??
     remote ??
     undefined;

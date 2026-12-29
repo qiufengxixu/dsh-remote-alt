@@ -24,7 +24,10 @@ export async function readSessionCatalog(listPage: (cursor?: string) => Promise<
     }
     if (page.desktopView !== null && typeof page.desktopView === 'object') desktopView = page.desktopView;
     for (const row of page.items ?? []) {
-      if (typeof row?.sessionId === 'string') rows.set(row.sessionId, row);
+      // Empty drafts are desktop placeholders, not conversations. Older plugins
+      // (0.3.55) sent them to match the desktop count; that filled the phone with
+      // 「未命名对话」. Keep the filter on both sides (2026-12-29).
+      if (typeof row?.sessionId === 'string' && row.blank !== true) rows.set(row.sessionId, row);
     }
     cursor = page.nextCursor || undefined;
     if (cursor) {

@@ -95,6 +95,45 @@ test('SSE jitter never exceeds the configured maximum', () => {
   connection.close();
 });
 
+test('an encrypted blob retries after the host forgot the E2E session', async () => {
+  const crypto = load('crypto');
+  const oldKey = new Uint8Array(32).fill(1);
+  const newKey = new Uint8Array(32).fill(2);
+  const prefix = new Uint8Array(16).fill(3);
+  const plain = crypto.utf8('hello');
+  const blobKey = crypto.hkdf(newKey, prefix, 'dshremote-blob-v1', 32);
+  const sealed = crypto.sealWithNonce(blobKey, crypto.blobNonce(prefix, 0), plain);
+  const frame = new Uint8Array(4 + sealed.length);
+  new DataView(frame.buffer).setUint32(0, sealed.length);
+  frame.set(sealed, 4);
+  let calls = 0;
+  const fetchImpl = async (_url, init) => {
+    calls += 1;
+    if (calls === 1) {
+      assert.equal(init.headers['x-dsh-session'], 'old');
+      return { ok: false, status: 401, headers: new Headers(), body: null, arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    assert.equal(init.headers['x-dsh-session'], 'new');
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'x-dsh-blob': crypto.b64uEncode(prefix) }),
+      body: null,
+      arrayBuffer: async () => frame.buffer,
+    };
+  };
+  const client = new RemoteClient({ baseUrl: 'http://localhost:8790', token: 'tok', deviceId: 'dev', fetchImpl });
+  client.secure = { id: 'old', key: oldKey };
+  client.ensureSecure = async () => {
+    client.secure = { id: 'new', key: newKey };
+    return client.secure;
+  };
+  const response = await client.fetchBlob('old', oldKey, '/v1/attachments/sha256:abc', '', undefined);
+  assert.equal(response.ok, true);
+  assert.equal(calls, 2);
+  assert.equal(new TextDecoder().decode(new Uint8Array(await response.arrayBuffer())), 'hello');
+});
+
 test('SSE can consume a streaming fetch body without accumulating text', async () => {
   const encoder = new TextEncoder();
   const body = new ReadableStream({
@@ -1000,6 +1039,7 @@ test('hello reopens a background subscription the server no longer has', async (
 /** 让 store 的旁路写入能够在测试里留下真实文件（其余测试只用空桩）。 */
 function memoryFileSystem() {
   const files = new Map();
+  let writes = 0;
   const uriOf = (parts) => parts.map((part) => (typeof part === 'string' ? part : part.uri)).join('/');
   class Directory {
     constructor(...parts) { this.uri = uriOf(parts); }
@@ -1012,6 +1052,7 @@ function memoryFileSystem() {
     get size() { return files.has(this.uri) ? Buffer.byteLength(files.get(this.uri), 'utf8') : 0; }
     create() { if (!files.has(this.uri)) files.set(this.uri, ''); }
     async write(content, options) {
+      writes += 1;
       const previous = options?.append === true ? files.get(this.uri) ?? '' : '';
       files.set(this.uri, previous + content);
     }
@@ -1032,6 +1073,7 @@ function memoryFileSystem() {
       EncodingType: { UTF8: 'utf8', Base64: 'base64' },
     },
     files,
+    writes: () => writes,
   };
 }
 
@@ -1079,4 +1121,27 @@ test('assistant stream frames are written to the live sidecar and cleared by a f
   await tick();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(fs.files.has(path), false);
+});
+
+test('a burst of live archive events is coalesced into one append', async () => {
+  const fs = memoryFileSystem();
+  const h = harness({ fileSystem: fs.module });
+  const entry = { ...archiveEntry('follow'), file: 'archives/host/a.jsonl' };
+  h.storage.set('dshremote_archives_v2:host', JSON.stringify({ a: entry }));
+  await h.actions.restore();
+  await tick();
+  const client = h.FakeClient.latest;
+  fs.files.set('file:///document/archives/host/a.jsonl', '');
+  h.store.setState({
+    connection: { ...h.store.getState().connection, status: 'connected' },
+    sessions: [{ sessionId: 'a', title: '运行', cwd: 'D:/old', active: true, running: true }],
+    archives: { ...h.store.getState().archives, a: entry },
+  });
+  const before = fs.writes();
+  for (let seq = 2; seq <= 51; seq += 1) {
+    client.emit('event', { sessionId: 'a', event: event(seq, 'turn/start', {}) });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(h.store.getState().archives.a.lastSeq, 51);
+  assert.ok(fs.writes() - before <= 5, 'burst should coalesce, writes=' + (fs.writes() - before));
 });

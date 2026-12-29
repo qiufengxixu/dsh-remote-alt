@@ -220,20 +220,16 @@ const draftIds = useRemoteStore((state) => state.draftIds);
     return map;
   }, [approvals, questions]);
 
-  // Refresh once the link (re)connects so the list is never stale.
-  useEffect(() => {
-    if (connection.status === 'connected') {
-      void actions.refreshSessions();
-      // Prompts asked while this screen was closed are only on the host.
-      void actions.refreshPrompts();
-    }
-  }, [actions, connection.status]);
-
-  // 每次回到列表都重读一遍「哪些对话还有草稿」（从对话页退出来时草稿可能刚存/刚清）。
+  // 每次回到列表都重读会话目录、提示和草稿：电脑端/插件更新后，列表不能只靠
+  // 「连接状态变化」刷新——从对话页返回时连接一直连着，旧列表会一直留着。
   useFocusEffect(
     useCallback(() => {
       void actions.refreshDrafts();
-    }, [actions]),
+      if (connection.status === 'connected') {
+        void actions.refreshSessions();
+        void actions.refreshPrompts();
+      }
+    }, [actions, connection.status]),
   );
 
   // 离线启动时也要知道哪些对话已经下载过（已下载角标 / 项目菜单里的计数）。

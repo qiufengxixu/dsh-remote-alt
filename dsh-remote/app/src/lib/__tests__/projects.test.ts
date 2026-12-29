@@ -72,6 +72,17 @@ test('stops a broken host from looping the same cursor forever', async () => {
   await assert.rejects(() => readAllSessions(async () => ({ items: [], nextCursor: 'same' })), /分页异常/);
 });
 
+test('empty drafts are not part of the phone session catalog', async () => {
+  const catalog = await readSessionCatalog(async () => ({
+    items: [
+      { sessionId: 'blank', blank: true },
+      { sessionId: 'real', blank: false },
+      { sessionId: 'legacy' },
+    ],
+  }));
+  assert.deepEqual(catalog.sessions.map((row) => row.sessionId), ['real', 'legacy']);
+});
+
 test('all 17 desktop projects remain visible with only seven populated, preserving desktop order and empty project identity', () => {
   const workspaces = Array.from({ length: 17 }, (_, i) => ({ id: 'w' + i, title: '项目 ' + i, path: 'D:/project-' + i }));
   const rows: SessionRow[] = workspaces.slice(0, 7).map((workspace, i) => ({ sessionId: 's' + i, workspaceId: workspace.id, updatedAt: i }));

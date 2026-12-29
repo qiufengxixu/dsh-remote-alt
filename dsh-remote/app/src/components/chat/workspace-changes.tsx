@@ -3,6 +3,11 @@ import { Pressable, View } from 'react-native';
 import { Text } from '../../primitives/text';
 import { useResolveClassNames } from 'uniwind';
 import { useRemoteStore } from '../../lib/store';
+import {
+  getWorkspaceChangesSummary,
+  recordWorkspaceChanges,
+  setWorkspaceChangesState,
+} from '../../lib/workspace-changes-state';
 import type { ChangedFile, WorkspaceChangeSummary, WorkspaceDiff } from '../../lib/types';
 import { fileNameFromPath, unifiedDiff } from '../../lib/session-files';
 import { CodeBlock } from '../code-block';
@@ -49,20 +54,41 @@ function FileDiff({ file, seq, index }: { file: ChangedFile; seq: number; index:
 export function WorkspaceChanges({ seq }: { seq: number }) {
   const { sessionId } = useSessionFiles();
   const loadChanges = useRemoteStore(s => s.actions.loadChanges);
-  const [summary, setSummary] = useState<WorkspaceChangeSummary>();
+  const [summary, setSummary] = useState<WorkspaceChangeSummary | undefined>(
+    () => getWorkspaceChangesSummary(sessionId, seq),
+  );
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
     if (!sessionId) return;
+    if (getWorkspaceChangesSummary(sessionId, seq) !== undefined) return;
     let active = true;
-    void loadChanges(sessionId, seq).then(s => { if (active) { setSummary(s); setError(''); } }).catch(e => { if (active) setError(e.message); });
+    void loadChanges(sessionId, seq).then(s => {
+      if (!active) return;
+      setSummary(s);
+      setError('');
+      recordWorkspaceChanges(sessionId, seq, s);
+    }).catch(e => {
+      if (!active) return;
+      setError(e.message);
+      // 出错时显示带重试的卡片，活动块需要保留。
+      setWorkspaceChangesState(sessionId, seq, 'available');
+    });
     return () => { active = false; };
   }, [sessionId, seq, loadChanges, retry]);
+  if (error) {
+    return <View className="mx-4 my-2 rounded-2xl border border-border bg-surface p-3">
+      <Text className="text-sm font-medium text-foreground">文件改动</Text>
+      <Pressable onPress={() => { setError(''); setRetry(retry + 1); }} accessibilityRole="button" className="min-h-12 justify-center"><Text className="text-xs text-destructive">{error}，点按重试</Text></Pressable>
+    </View>;
+  }
+  // 历史改动快照已在桌面释放时没有可展示的信息；不要显示一张死卡片，
+  // 也不要在加载期间先闪一张「正在读取」的卡片。
+  if (!summary || summary.unavailable) return null;
   return <View className="mx-4 my-2 rounded-2xl border border-border bg-surface p-3">
-    <Text className="text-sm font-medium text-foreground">文件改动{summary?.total !== undefined ? '（' + summary.total + '）' : ''}</Text>
-    {summary?.files?.slice(0, showAll ? undefined : 3).map((file, index) => <FileDiff key={file.path} file={file} seq={seq} index={index} />)}
-    {(summary?.files?.length ?? 0) > 3 ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAll }} onPress={() => setShowAll(!showAll)} className="min-h-11 flex-row items-center justify-center gap-1"><Text className="text-xs text-muted">{showAll ? '收起' : '显示更多（' + ((summary?.files?.length ?? 0) - 3) + '）'}</Text></Pressable> : null}
-    {error ? <Pressable onPress={() => { setError(''); setRetry(retry + 1); }} className="min-h-12 justify-center"><Text className="text-xs text-destructive">{error}，点按重试</Text></Pressable> : summary?.unavailable ? <Text className="py-2 text-xs leading-5 text-muted">此历史改动快照已在桌面释放，无法还原当时的文件差异。</Text> : !summary ? <Text className="py-2 text-xs text-muted">正在读取文件改动…</Text> : null}
+    <Text className="text-sm font-medium text-foreground">文件改动{summary.total !== undefined ? '（' + summary.total + '）' : ''}</Text>
+    {summary.files?.slice(0, showAll ? undefined : 3).map((file, index) => <FileDiff key={file.path} file={file} seq={seq} index={index} />)}
+    {(summary.files?.length ?? 0) > 3 ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAll }} onPress={() => setShowAll(!showAll)} className="min-h-11 flex-row items-center justify-center gap-1"><Text className="text-xs text-muted">{showAll ? '收起' : '显示更多（' + ((summary.files?.length ?? 0) - 3) + '）'}</Text></Pressable> : null}
   </View>;
 }

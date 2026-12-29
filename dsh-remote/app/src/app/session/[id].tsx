@@ -342,7 +342,9 @@ export default function SessionScreen() {
   // 离线档案回放：同一套 buildTranscript，只是事件来自文件。必须放在 items 之后
   // （在线分支要用 items），否则就是 useMemo 里的 TDZ。
   const archiveItems = useMemo(
-    () => (archive.state.status === "ready" ? buildTranscript(archive.state.events) : []),
+    () => (archive.state.status === "ready"
+      ? buildTranscript(archive.state.events.filter((event) => event.type !== "workspace/changes"))
+      : []),
     [archive.state],
   );
   const displayItems = replaying ? archiveItems : items;

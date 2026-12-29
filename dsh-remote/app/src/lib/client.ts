@@ -39,6 +39,7 @@ import type {
   CommandDescriptor,
   CommandRunResult,
   CreateSessionOptions,
+  DesktopView,
   Device,
   Health,
   HelloPayload,
@@ -88,6 +89,8 @@ export interface ClientEvents {
   status: SessionStatusPayload;
   /** session.added / session.removed. */
   listChanged: { kind: 'added'; row: SessionRow } | { kind: 'removed'; sessionId: string };
+  /** Desktop view preference changed (manual session order). */
+  desktopView: DesktopView;
   /** approval.request. */
   approval: Approval;
   /** approval.resolved. */
@@ -626,71 +629,81 @@ export class RemoteClient {
     signal?: AbortSignal,
     origin?: string,
   ): Promise<SecureBlobResponse> {
-    const seq = ++this.phoneSeq;
-    const envelope = { p: path, ...(query.length > 0 ? { q: query } : {}), ...(range === undefined ? {} : { r: range }) };
-    const ciphertext = b64uEncode(seal(key, 0, seq, utf8(JSON.stringify(envelope))));
-    const blobFetch = this.preferStreamingBlobFetch ? (await loadStreamingFetch()) ?? this.fetchImpl : this.fetchImpl;
-    const response = await blobFetch(joinUrl(origin ?? this.baseUrl, '/v1/e2e/blob'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'x-dsh-session': sessionId,
-        'x-dsh-seq': String(seq),
-      },
-      body: ciphertext,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    if (!response.ok) {
-      return {
-        ok: false,
-        status: response.status,
-        headers: response.headers,
-        body: null,
-        arrayBuffer: async () => new ArrayBuffer(0),
-      };
-    }
-    const prefix = b64uDecode(response.headers.get('x-dsh-blob') ?? '');
-    if (prefix === null || prefix.length !== 16) {
-      throw new ApiError(0, 'invalid-argument', '电脑端下载响应缺少加密头');
-    }
-    const blobKey = hkdf(key, prefix, 'dshremote-blob-v1', 32);
-    const rawReader = response.body?.getReader();
-    if (rawReader === undefined) {
-      const plain = decryptFrames(blobKey, prefix, new Uint8Array(await response.arrayBuffer()));
-      let consumed = false;
+    const attempt = async (id: string, sessionKey: Uint8Array): Promise<SecureBlobResponse> => {
+      const seq = ++this.phoneSeq;
+      const envelope = { p: path, ...(query.length > 0 ? { q: query } : {}), ...(range === undefined ? {} : { r: range }) };
+      const ciphertext = b64uEncode(seal(sessionKey, 0, seq, utf8(JSON.stringify(envelope))));
+      const blobFetch = this.preferStreamingBlobFetch ? (await loadStreamingFetch()) ?? this.fetchImpl : this.fetchImpl;
+      const response = await blobFetch(joinUrl(origin ?? this.baseUrl, '/v1/e2e/blob'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'x-dsh-session': id,
+          'x-dsh-seq': String(seq),
+        },
+        body: ciphertext,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status,
+          headers: response.headers,
+          body: null,
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      const prefix = b64uDecode(response.headers.get('x-dsh-blob') ?? '');
+      if (prefix === null || prefix.length !== 16) {
+        throw new ApiError(0, 'invalid-argument', '电脑端下载响应缺少加密头');
+      }
+      const blobKey = hkdf(sessionKey, prefix, 'dshremote-blob-v1', 32);
+      const rawReader = response.body?.getReader();
+      if (rawReader === undefined) {
+        const plain = decryptFrames(blobKey, prefix, new Uint8Array(await response.arrayBuffer()));
+        let consumed = false;
+        return {
+          ok: true,
+          status: response.status,
+          headers: response.headers,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (consumed) return { done: true };
+                consumed = true;
+                return { done: false, value: plain };
+              },
+            }),
+          },
+          arrayBuffer: async () => plain.buffer.slice(plain.byteOffset, plain.byteOffset + plain.byteLength) as ArrayBuffer,
+        };
+      }
+      const reader = decryptingReader(blobKey, prefix, rawReader);
       return {
         ok: true,
         status: response.status,
         headers: response.headers,
-        body: {
-          getReader: () => ({
-            read: async () => {
-              if (consumed) return { done: true };
-              consumed = true;
-              return { done: false, value: plain };
-            },
-          }),
+        body: { getReader: () => reader },
+        arrayBuffer: async () => {
+          const chunks: Uint8Array[] = [];
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (next.value) chunks.push(next.value);
+          }
+          const all = concatChunks(chunks);
+          return all.buffer.slice(all.byteOffset, all.byteOffset + all.byteLength) as ArrayBuffer;
         },
-        arrayBuffer: async () => plain.buffer.slice(plain.byteOffset, plain.byteOffset + plain.byteLength) as ArrayBuffer,
       };
-    }
-    const reader = decryptingReader(blobKey, prefix, rawReader);
-    return {
-      ok: true,
-      status: response.status,
-      headers: response.headers,
-      body: { getReader: () => reader },
-      arrayBuffer: async () => {
-        const chunks: Uint8Array[] = [];
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) break;
-          if (next.value) chunks.push(next.value);
-        }
-        const all = concatChunks(chunks);
-        return all.buffer.slice(all.byteOffset, all.byteOffset + all.byteLength) as ArrayBuffer;
-      },
     };
+    const first = await attempt(sessionId, key);
+    if (first.status !== 401) return first;
+    // 电脑端重启 / 插件重载后，内存里的 E2E 会话会失效。普通 REST 走 send()
+    // 会自动重新握手；blob 是单独的下载通道，以前拿到 401 就直接失败，图片和
+    // 档案里的图会一直「暂不可用」。这里清掉旧会话、重新握手再试一次。
+    if (this.secure?.id === sessionId) this.clearSecure();
+    const fresh = await this.ensureSecure();
+    return attempt(fresh.id, fresh.key);
   }
 
   // -------------------------------------------------------------- pairing
@@ -1311,6 +1324,9 @@ export class RemoteClient {
         if (typeof payload.sessionId === 'string') this.emit('listChanged', { kind: 'removed', sessionId: payload.sessionId });
         return;
       }
+      case 'desktop.view':
+        this.emit('desktopView', payload as unknown as DesktopView);
+        return;
       case 'approval.request': {
         const approval = payload as unknown as Approval;
         if (typeof approval.id === 'string') this.emit('approval', approval);

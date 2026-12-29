@@ -637,6 +637,11 @@ export async function createRemoteRuntime(options) {
                 json(400, { error: "invalid-argument", message: "desktop view must be an object" });
                 return;
               }
+              try {
+                hub.broadcast("desktop.view", saved);
+              } catch (error) {
+                logger?.warn?.("dsh-remote: desktop view broadcast failed: " + (error?.message ?? error));
+              }
               json(200, { ok: true, orderBy: saved.orderBy, updatedAt: saved.updatedAt });
             }
           }), "dsh-remote: desktop view route");
