@@ -16,6 +16,7 @@ import { DownloadSettingsSection } from '../components/chat/download-settings';
 import { DownloadHistorySection } from '../components/chat/download-history';
 import { AppButton } from '../components/common/app-button';
 import { ConnectionBadge } from '../components/common/connection-badge';
+import { StatusDot } from '../components/common/status-dot';
 import { ErrorBanner } from '../components/common/error-banner';
 import { BackIcon, ChevronRightIcon, PowerIcon, RefreshIcon, ScanIcon, ShareIcon } from '../components/common/icons';
 import { ScreenFrame, ScreenTitle, SectionCard } from '../components/common/screen';
@@ -572,7 +573,7 @@ export default function SettingsScreen() {
                     className="min-w-0 flex-1 gap-1 active:opacity-70"
                   >
                     <View className="flex-row items-center gap-2">
-                      <View className={'h-2 w-2 rounded-full ' + (item.online ? 'bg-success' : 'bg-muted')} />
+                      <StatusDot online={item.online} />
                       <Text className="flex-1 text-sm font-medium text-foreground" numberOfLines={1}>
                         {hostDisplayName(item)}
                       </Text>

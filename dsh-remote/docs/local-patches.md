@@ -6993,6 +6993,73 @@ bug 在 `download-progress.ts`：`startDownload()` 的参数没有 `routeLabel`�
 `4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
 本机运行中的插件已是 0.3.54，无需重启。
 
+### 14.210 App 0.5.46：设备/连接未连接状态点由灰色改红色（2026-12-29）
+
+用户 2026-12-29 反馈：已配对设备在线是绿色小点、未连接是灰色小点，要求把
+「没连上」改成红色小点更明显，并检查设置页及其他有同样状态点的地方。
+
+根因：在线/离线圆点的颜色是各页面手写的（`bg-success` / `bg-muted`），离线一律
+灰色，与在线绿点的对比很弱。现在统一成：
+
+- 新增 `components/common/status-dot.tsx` 的 `StatusDot`：`online` 为绿
+  （`bg-success`），否则红（`bg-destructive`）。设置页「已配对设备」列表、
+  「清理离线档案」页的设备行、多电脑「选择电脑」弹层都改用它（弹层里的绿点也
+  不再写死，跟 `host.online` 走）。清理页里已移除配对的设备（orphan）同样按
+  离线显示红点。
+- `components/common/connection-badge.tsx`：`idle`（未连接）的圆点由
+  `bg-muted` 改为 `bg-destructive`；`connecting` 仍是黄、`connected` 绿、
+  `error` 红。会话列表页和设置页顶部共用的就是这个徽章，所以两处一起生效。
+- 其余灰点都是「三个点」更多按钮或子智能体运行状态（`chat-header` 的
+  `bg-muted/40`），不是连接状态，保持不动。
+- 回归测试：新增 `status-dots.test.mjs` 4 条，锁住共享颜色、三处调用点、
+  设置页不再出现 `bg-success : bg-muted` 的写法、徽章 idle 为红。
+
+验证：App **823/823**、`tsc --noEmit`、`expo lint` 通过；插件无改动（**281/281**，仍 0.3.54）。
+
+版本：App **0.5.46**（versionCode **257**）；APK `dsh-remote-0.5.46.apk`，
+76,051,546 B，SHA-256
+`E36DEDB70C02B2B55B98A02F8E54553A6FAE442C0D54C263469F594E0870E725`。
+插件 **0.3.54**（未改）：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机运行中的插件已是 0.3.54，无需再重启。
+
+### 14.211 App 0.5.47：截断的持续档案不再被兜底扫描跳过；列表角标标明「已截断」（2026-12-29）
+
+用户 2026-12-29 截图（DSH-APK 项目里「新功能：反馈问题入口」显示
+「刚刚 · 有新内容 · 2.5 MB · 运行中」）：「为什么有新内容但是一直不自动下载，
+你看看是不是有bug」。
+
+**确认是 bug。** 持续档案被容量上限截断（`entry.truncated = true`）后，
+`startArchiveSweep()` 的 15 秒兜底扫描把 `truncated` 直接过滤掉了：
+即使后来删了别的档案、总占用已经低于上限，它也永远不会再调用
+`catchUpArchive()` 去解除截断并继续追加；列表角标又只显示「有新内容」，
+所以看起来像自动下载坏了。
+
+修法：
+
+- `archive-format.ts` 新增 `archiveFollowSweepIds()`：兜底扫描候选包含
+  **截断的持续档案**（归档会话仍跳过）。`startArchiveSweep()` 改用它，
+  并在 `catchUpArchive()` 结束后再 `reconcileArchiveLiveFollows()`，
+  空间腾出来后能立刻恢复后台追更。
+- `archiveBadgeLabel()`：`truncated` 优先显示「已截断」（不再只写「有新内容」）；
+  会话列表角标同时按警告色渲染（`stale || truncated`）。
+- 测试：`archive-format.test.ts` 新增截断角标与 `archiveFollowSweepIds()`
+  用例（截断/正常 follow 都入选，snapshot 与已归档跳过）。
+
+**口径提醒**：如果会话菜单里写的是「持续下载」（不是「停止持续下载」），
+这条档案仍是**快照**，不会自动下；需要点一次「持续下载」，或打开设置里的
+「持续下载全部对话」/项目的「持续下载整个项目」。截断修复只针对已经是
+持续下载、但被容量上限卡住的档案。
+
+验证：App **824/824**、`tsc --noEmit`、`expo lint` 通过；插件无改动（**281/281**，仍 0.3.54）。
+
+版本：App **0.5.47**（versionCode **258**）；APK `dsh-remote-0.5.47.apk`，
+76,051,546 B，SHA-256
+`F776F60AE5C83D238C23C024A08765A2FDD6FC2969FFA9520C6099CD81B01F26`。
+插件 **0.3.54**（未改）：`dsh-remote-harness-0.3.54.tgz`，213,078 B，SHA-256
+`4152234B867E9512D85B6137795BAB230F38D486BFC4C080536BA6E41707566D`。
+本机运行中的插件已是 0.3.54，无需再重启。
+
 ## 15. 已知限制
 
 - 中断后重试仍失败时，App 只重试 3 次；缓存里的 `dsh-download-part-*` 会留着等同一 URL 再续（目前没有按时间清理）。

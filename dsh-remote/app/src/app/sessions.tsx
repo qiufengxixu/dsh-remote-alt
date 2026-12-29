@@ -403,6 +403,7 @@ const draftIds = useRemoteStore((state) => state.draftIds);
   const renderSessionRow = (row: SessionRow) => {
     const pendingKind = pendingBySession.get(row.sessionId);
     const entry = archives[row.sessionId];
+    const truncated = entry?.truncated === true;
     const stale = archiveBehind[row.sessionId] === true || isArchiveStale(entry, row.updatedAt);
     const title = row.title?.trim() || '未命名对话';
     return (
@@ -441,7 +442,7 @@ const draftIds = useRemoteStore((state) => state.draftIds);
               {row.pinned && !row.archived ? pinnedPill() : null}
               {pendingKind ? pendingPill(PENDING_LABELS[pendingKind]) : null}
               {draftIds[row.sessionId] ? draftPill() : null}
-              {entry !== undefined ? archivePill(archiveBadgeLabel(entry, stale), stale) : null}
+              {entry !== undefined ? archivePill(archiveBadgeLabel(entry, stale), stale || truncated) : null}
               {row.running ? runningPill() : null}
             </View>
           </View>

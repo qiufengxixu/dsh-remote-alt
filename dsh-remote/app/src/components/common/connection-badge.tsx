@@ -13,7 +13,8 @@ const LABELS: Record<ConnectionStatus, string> = {
 };
 
 const DOT: Record<ConnectionStatus, string> = {
-  idle: 'bg-muted',
+  // 未连接也用红点，和在线绿点形成明确对比（用户 2026-12-29）。
+  idle: 'bg-destructive',
   connecting: 'bg-warning',
   connected: 'bg-success',
   error: 'bg-destructive',

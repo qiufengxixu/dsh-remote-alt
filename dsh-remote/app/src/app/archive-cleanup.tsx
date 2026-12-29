@@ -13,6 +13,7 @@ import { useResolveClassNames } from 'uniwind';
 
 import { Text } from '../primitives/text';
 import { CheckBox } from '../components/common/check-box';
+import { StatusDot } from '../components/common/status-dot';
 import {
   BackIcon,
   ChevronRightIcon,
@@ -251,11 +252,7 @@ export default function ArchiveCleanupScreen() {
                     onPress={() => toggleFolded(device.hostId)}
                     className="min-w-0 flex-1 flex-row items-center gap-2 active:opacity-80"
                   >
-                    <View
-                      className={
-                        'h-2 w-2 rounded-full ' + (device.orphan ? 'bg-muted' : device.online ? 'bg-success' : 'bg-muted')
-                      }
-                    />
+                    <StatusDot online={device.online === true} />
                     <Text className="min-w-0 flex-1 text-[15px] font-semibold text-foreground" numberOfLines={1}>
                       {device.name}
                     </Text>

@@ -62,6 +62,7 @@ import {
 import { orphanArchiveIds } from './archive-orphans';
 import { shouldSeedArchive } from './archive-seed';
 import {
+  archiveFollowSweepIds,
   archiveImageIds,
   archiveNeedsIncrement,
   archiveTruncationLifted,
@@ -3042,13 +3043,15 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       if (state.connection.status !== 'connected') return;
       // 状态帧丢了、后台订阅被上游关掉：每 15 s 至少对齐一次。
       reconcileArchiveLiveFollows();
-      const ids = Object.entries(state.archives)
-        .filter(([id, entry]) => entry.mode === 'follow' && !entry.truncated && state.archivedIds[id] !== true)
-        .map(([id]) => id);
+      // 截断的也要轮到：空间腾出来后 catchUpArchive() 会解除截断并接着补；
+      // 以前把 truncated 过滤掉，截断档案永远没有下一次机会。
+      const ids = archiveFollowSweepIds(state.archives, state.archivedIds);
       if (ids.length === 0) return;
       const sessionId = ids[archiveSweepCursor % ids.length];
       archiveSweepCursor += 1;
-      if (sessionId !== undefined) void catchUpArchive(sessionId);
+      if (sessionId !== undefined) {
+        void catchUpArchive(sessionId).finally(() => reconcileArchiveLiveFollows());
+      }
     }, ARCHIVE_SWEEP_MS);
     (archiveSweep as unknown as { unref?: () => void }).unref?.();
   }

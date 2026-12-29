@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Text } from '../../primitives/text';
 import { hostDisplayName, type HostSummary } from '../../lib/hosts';
 import { AppButton } from './app-button';
+import { StatusDot } from './status-dot';
 import { WallpaperPlate } from './wallpaper-plate';
 
 export function HostChooserSheet({
@@ -43,7 +44,7 @@ export function HostChooserSheet({
                 className="rounded-xl border border-border px-3 py-3 active:bg-surface"
               >
                 <View className="flex-row items-center gap-2">
-                  <View className="h-2 w-2 rounded-full bg-success" />
+                  <StatusDot online={host.online} />
                   <Text className="flex-1 text-sm font-medium text-foreground" numberOfLines={1}>
                     {hostDisplayName(host)}
                   </Text>

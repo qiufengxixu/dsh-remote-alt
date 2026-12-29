@@ -14,6 +14,7 @@ import {
   ARCHIVE_TOTAL_LIMIT,
   archiveBadgeLabel,
   archiveFileName,
+  archiveFollowSweepIds,
   archiveFilePath,
   archiveImageIds,
   archiveNeedsIncrement,
@@ -647,7 +648,20 @@ test('archiveBadgeLabel carries the size and the state', () => {
   assert.equal(archiveBadgeLabel(entry, false), '已下载 · 2 KB');
   assert.equal(archiveBadgeLabel(entry, true), '有新内容 · 2 KB');
   assert.equal(archiveBadgeLabel(entryWith({ bytes: 0 }), false), '已下载');
+  assert.equal(archiveBadgeLabel(entryWith({ bytes: 2048, truncated: true }), false), '已截断 · 2 KB');
+  assert.equal(archiveBadgeLabel(entryWith({ bytes: 2048, truncated: true }), true), '已截断 · 2 KB');
   assert.equal(archiveBadgeLabel(undefined, true), '');
+});
+
+test('the fallback sweep includes truncated follow archives so they can resume', () => {
+  const archives = {
+    a: entryWith({ mode: 'follow', truncated: true }),
+    b: entryWith({ mode: 'follow' }),
+    c: entryWith({ mode: 'snapshot' }),
+    d: entryWith({ mode: 'follow' }),
+  };
+  assert.deepEqual(archiveFollowSweepIds(archives, { d: true }).sort(), ['a', 'b']);
+  assert.deepEqual(archiveFollowSweepIds(undefined, {}), []);
 });
 
 test('toArchiveLines keeps the host timestamp for hostUpdatedAt', () => {

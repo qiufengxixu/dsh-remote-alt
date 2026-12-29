@@ -846,13 +846,37 @@ export function archiveTruncationLifted(
   return total < limit;
 }
 
+/**
+ * 15 秒兜底扫描要轮到的档案。
+ *
+ * 截断的持续档案也要算进来：以前把 `truncated` 直接过滤掉，空间腾出来以后
+ * 永远不会再试一次 `catchUpArchive()` 去解除截断，列表却一直只写「有新内容」。
+ * 归档会话仍然跳过（0.5.42）。
+ */
+export function archiveFollowSweepIds(
+  archives: ArchiveIndex | null | undefined,
+  archivedIds?: Readonly<Record<string, true>> | null,
+): string[] {
+  if (!archives || typeof archives !== 'object') return [];
+  const ids: string[] = [];
+  for (const [id, entry] of Object.entries(archives)) {
+    if (entry?.mode !== 'follow') continue;
+    if (archivedIds?.[id] === true) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+
 /** 「已下载 · 1.2 MB」 / 「有新内容 · 1.2 MB」；没档案时返回空串。 */export function archiveBadgeLabel(
   entry: ArchiveEntry | null | undefined,
   stale: boolean,
 ): string {
   if (!entry) return '';
   const size = formatArchiveBytes(entry.bytes);
-  return (stale ? '有新内容' : '已下载') + (size.length > 0 ? ' · ' + size : '');
+  // 截断比「有新内容」更具体：它解释为什么一直不自动补（容量上限），
+  // 列表上不能只写「有新内容」让人以为是自动下载坏了。
+  const state = entry.truncated === true ? '已截断' : stale ? '有新内容' : '已下载';
+  return state + (size.length > 0 ? ' · ' + size : '');
 }
 
 /** 「72 KB」 / 「1.2 MB」；0 字节时返回空串（宁可不显示，也不撒谎）。 */
