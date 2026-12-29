@@ -174,6 +174,8 @@ export default function SettingsScreen() {
   const [renameTarget, setRenameTarget] = useState<HostSummary | undefined>();
   const restartDropSeen = useRef(false);
   const restartTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const shutdownTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const rebootTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // 上次检测的结果存在本机（只存结果，不存密码）；卡片上只用来显示检测时间。
   const [lastCheck, setLastCheck] = useState<WorkBuddyCheck | undefined>();
 
@@ -374,6 +376,8 @@ export default function SettingsScreen() {
 
   useEffect(() => () => {
     if (restartTimer.current) clearTimeout(restartTimer.current);
+    if (shutdownTimer.current) clearTimeout(shutdownTimer.current);
+    if (rebootTimer.current) clearTimeout(rebootTimer.current);
   }, []);
 
   const restartHost = useCallback(() => {
@@ -385,10 +389,12 @@ export default function SettingsScreen() {
         style: 'destructive',
         onPress: () => {
           void (async () => {
+            setError(undefined);
             setRestarting(true);
             restartDropSeen.current = false;
             try {
-              await actions.restartHost();
+              const result = await actions.restartHost();
+              if (result?.ok !== true) throw new Error(result?.error ?? '电脑端没有开始重启 DSH');
               if (restartTimer.current) clearTimeout(restartTimer.current);
               restartTimer.current = setTimeout(() => {
                 restartTimer.current = undefined;
@@ -413,9 +419,20 @@ export default function SettingsScreen() {
         style: 'destructive',
         onPress: () => {
           void (async () => {
+            setError(undefined);
+            if (shutdownTimer.current) {
+              clearTimeout(shutdownTimer.current);
+              shutdownTimer.current = undefined;
+            }
             setShuttingDown(true);
             try {
-              await actions.shutdownHost();
+              const result = await actions.shutdownHost();
+              if (result?.ok !== true) throw new Error(result?.error ?? '电脑端没有开始关机');
+              shutdownTimer.current = setTimeout(() => {
+                shutdownTimer.current = undefined;
+                setShuttingDown(false);
+                setError('电脑还没有关机：关机命令可能被系统或其它程序拦下，请检查电脑后再试。');
+              }, 20000);
             } catch (cause) {
               setShuttingDown(false);
               setError(describeError(cause));
@@ -435,9 +452,20 @@ export default function SettingsScreen() {
         style: 'destructive',
         onPress: () => {
           void (async () => {
+            setError(undefined);
+            if (rebootTimer.current) {
+              clearTimeout(rebootTimer.current);
+              rebootTimer.current = undefined;
+            }
             setRebooting(true);
             try {
-              await actions.rebootHost();
+              const result = await actions.rebootHost();
+              if (result?.ok !== true) throw new Error(result?.error ?? '电脑端没有开始重启电脑');
+              rebootTimer.current = setTimeout(() => {
+                rebootTimer.current = undefined;
+                setRebooting(false);
+                setError('电脑还没有重启：重启命令可能被系统或其它程序拦下，请检查电脑后再试。');
+              }, 20000);
             } catch (cause) {
               setRebooting(false);
               setError(describeError(cause));

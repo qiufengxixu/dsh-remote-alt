@@ -20,7 +20,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 
 /**
@@ -31,11 +31,14 @@ export const RESTART_HELPER = [
   'const { spawn } = require("node:child_process");',
   'let plan = {};',
   'try { plan = JSON.parse(process.env.DSH_REMOTE_RESTART_PLAN || "{}"); } catch { process.exit(0); }',
+  'const fs = require("node:fs");',
+  'const log = (text) => { if (!plan.logFile) return; try { fs.appendFileSync(plan.logFile, new Date().toISOString() + " " + text + "\\n"); } catch {} };',
   'const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));',
   'const alive = (pid) => { if (!Number.isInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (error) { return Boolean(error) && error.code === "EPERM"; } };',
   'const stop = async (pid) => { if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return; try { process.kill(pid, "SIGTERM"); } catch {} for (let i = 0; i < 30; i += 1) { if (!alive(pid)) return; await sleep(50); } try { process.kill(pid, "SIGKILL"); } catch {} for (let i = 0; i < 10; i += 1) { if (!alive(pid)) return; await sleep(50); } };',
   '(async () => {',
   '  await sleep(Number.isFinite(plan.delayMs) ? plan.delayMs : 1500);',
+  '  log("helper started (" + String(plan.mode || "") + ")");',
   '  for (const pid of Array.isArray(plan.killPids) ? plan.killPids : []) await stop(pid);',
   '  await sleep(Number.isFinite(plan.relaunchDelayMs) ? plan.relaunchDelayMs : 800);',
   '  const env = { ...process.env };',
@@ -45,8 +48,10 @@ export const RESTART_HELPER = [
   '  }',
   '  try {',
   '    const child = spawn(plan.command, Array.isArray(plan.args) ? plan.args : [], { cwd: plan.cwd || undefined, env, detached: true, stdio: "ignore", windowsHide: true });',
-  '    child.unref();',
-  '  } catch {}',
+  '    log("spawned pid=" + String(child.pid) + " command=" + String(plan.command));',
+  '    child.on("error", (error) => log("spawn error: " + String(error && error.message || error)));',
+  '    if (plan.waitForExit === true) { child.on("exit", (code, signal) => log("command exited code=" + String(code) + " signal=" + String(signal))); } else { child.unref(); }',
+  '  } catch (error) { log("spawn threw: " + String(error && error.message || error)); }',
   '})();'
 ].join("\n");
 
@@ -126,6 +131,15 @@ export function createRestartController(options = {}) {
   const baseEnv = options.env ?? process.env;
   const electron = typeof (options.versions ?? process.versions)?.electron === "string";
   const label = typeof options.label === "string" && options.label.length > 0 ? options.label : "restart";
+  const logFile = typeof options.logFile === "string" && options.logFile.length > 0 ? options.logFile : undefined;
+  const appendLog = (text) => {
+    if (logFile === undefined) return;
+    try {
+      appendFileSync(logFile, new Date().toISOString() + " " + text + "\n");
+    } catch {
+      // Diagnostics must never break the action.
+    }
+  };
   let pending = false;
 
   return {
@@ -151,7 +165,9 @@ export function createRestartController(options = {}) {
       if (pending) return { ok: true, pending: true };
       pending = true;
       try {
-        const env = { ...baseEnv, DSH_REMOTE_RESTART_PLAN: JSON.stringify(plan) };
+        const helperPlan = logFile === undefined ? plan : { ...plan, logFile };
+        const env = { ...baseEnv, DSH_REMOTE_RESTART_PLAN: JSON.stringify(helperPlan) };
+        appendLog("request " + label + " mode=" + String(plan.mode ?? "") + " command=" + String(plan.command ?? ""));
         // Electron's Node mode needs this for the helper itself; the helper
         // removes it again before starting the real DSH process.
         if (electron) env.ELECTRON_RUN_AS_NODE = "1";
@@ -164,16 +180,18 @@ export function createRestartController(options = {}) {
         if (child !== null && typeof child === "object" && typeof child.on === "function") {
           child.on("error", (error) => {
             pending = false;
+            appendLog(label + " helper error: " + (error?.message ?? error));
             logger?.warn?.("dsh-remote: restart helper failed: " + (error?.message ?? error));
           });
         }
         if (child !== null && typeof child === "object" && typeof child.unref === "function") child.unref();
         logger?.info?.("dsh-remote: " + label + " requested (" + plan.mode + " mode)");
         return { ok: true, pending: false };
-      } catch (error) {
-        pending = false;
-        logger?.warn?.("dsh-remote: could not spawn the " + label + " helper: " + (error?.message ?? error));
-        return { ok: false, error: "无法启动辅助进程" };
+        } catch (error) {
+          pending = false;
+          appendLog(label + " helper spawn threw: " + (error?.message ?? error));
+          logger?.warn?.("dsh-remote: could not spawn the " + label + " helper: " + (error?.message ?? error));
+          return { ok: false, error: "无法启动辅助进程" };
       }
     }
   };
@@ -197,6 +215,9 @@ function planPower(action, source = {}) {
     cwd,
     unsetEnv: [],
     killPids: [],
+    // Power commands exit quickly; keep the helper around long enough to log
+    // whether shutdown.exe / shutdown actually started or failed.
+    waitForExit: true,
     delayMs: 1500,
     relaunchDelayMs: 0
   };
@@ -205,7 +226,9 @@ function planPower(action, source = {}) {
     return {
       ...base,
       command: root + "\\System32\\shutdown.exe",
-      args: [action === "reboot" ? "/r" : "/s", "/t", "0"]
+      // /f is required for a remote power action: without it Windows waits for
+      // (or is blocked by) open applications and can silently cancel the shutdown.
+      args: [action === "reboot" ? "/r" : "/s", "/f", "/t", "0"]
     };
   }
   if (platform === "darwin") {

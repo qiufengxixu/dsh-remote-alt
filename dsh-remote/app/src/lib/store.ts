@@ -2203,8 +2203,18 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   /** 正在补增量的会话，避免同一会话两个补齐撞在一起。 */
   const archiveInFlight = new Set<string>();
   const archiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 这一轮定时器是否要强制向宿主确认（不看本地会话行时间）。 */
+  const archiveTimerForce = new Set<string>();
   let archiveSweep: ReturnType<typeof setInterval> | undefined;
-  let archiveSweepCursor = 0;
+  /**
+   * 补下载队列：列表刷新/状态帧可能一次发现十几条「有新内容」，全部排队，
+   * 同时最多补两条。以前兜底扫描每 15 秒只轮一条，20 多条持续档案时要等
+   * 好几分钟，看起来就像「检测到了却不下载」。
+   */
+  const ARCHIVE_CATCHUP_CONCURRENCY = 2;
+  const archiveCatchUpQueue: string[] = [];
+  const archiveCatchUpQueued = new Map<string, boolean>();
+  let archiveCatchUpActive = 0;
   /** 当前任务的取消标记（每次开始新任务换一个对象，旧任务读自己的）。 */
   let archiveSignal: { cancelled: boolean } = { cancelled: false };
   /** 旧档案的 hostUpdatedAt 每台电脑只在第一次 hydrate 时补。 */
@@ -2915,7 +2925,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   }
 
   /** 补一次增量：从最新一页往回翻到 lastSeq 接上为止（协议没有 afterSeq）。 */
-  async function catchUpArchive(sessionId: string): Promise<void> {
+  async function catchUpArchive(sessionId: string, force = false): Promise<void> {
     const scope = archiveScopeKey();
     const found = archiveEntry(sessionId);
     const active = client;
@@ -2927,7 +2937,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     // 把最新一页（最多 200 条消息，实测能到 5 MB 明文）重新拉回来解密。
     // 这曾经是进对话时卡住一到两秒的直接原因。
     const row = get().sessions.find((item) => item.sessionId === sessionId);
-    if (!archiveNeedsIncrement(entry, row?.updatedAt, get().archiveBehind[sessionId] === true)) return;
+    if (!force && !archiveNeedsIncrement(entry, row?.updatedAt, get().archiveBehind[sessionId] === true)) return;
     if (archiveWrites.has(sessionId) || archiveInFlight.has(sessionId)) return;
     archiveInFlight.add(sessionId);
     try {
@@ -2951,17 +2961,73 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     }
   }
 
-  /** 一次回合结束后延迟补一次（同一会话合并成一跳）。 */
-  function scheduleArchiveCatchUp(sessionId: string, delayMs = 1200): void {
-    if (archiveTimers.has(sessionId)) return;
+  /** 补下载队列：最多同时跑 ARCHIVE_CATCHUP_CONCURRENCY 条，同一会话去重。 */
+  function enqueueArchiveCatchUp(sessionId: string, force = false): void {
+    const queued = archiveCatchUpQueued.get(sessionId);
+    if (queued !== undefined) {
+      if (force && !queued) archiveCatchUpQueued.set(sessionId, true);
+      return;
+    }
+    archiveCatchUpQueued.set(sessionId, force);
+    archiveCatchUpQueue.push(sessionId);
+    pumpArchiveCatchUp();
+  }
+
+  function pumpArchiveCatchUp(): void {
+    while (archiveCatchUpActive < ARCHIVE_CATCHUP_CONCURRENCY && archiveCatchUpQueue.length > 0) {
+      const sessionId = archiveCatchUpQueue.shift();
+      if (sessionId === undefined) return;
+      const force = archiveCatchUpQueued.get(sessionId) === true;
+      archiveCatchUpQueued.delete(sessionId);
+      if (archiveInFlight.has(sessionId) || archiveWrites.has(sessionId)) {
+        // 同一条正在补/正在被快照重写：等它结束再来，别把这次「有新内容」丢掉。
+        const retry = setTimeout(() => enqueueArchiveCatchUp(sessionId, force), 500);
+        (retry as unknown as { unref?: () => void }).unref?.();
+        continue;
+      }
+      archiveCatchUpActive += 1;
+      void catchUpArchive(sessionId, force)
+        .catch(() => undefined)
+        .finally(() => {
+          archiveCatchUpActive -= 1;
+          pumpArchiveCatchUp();
+        });
+    }
+  }
+
+  /** 一次回合结束后延迟补一次（同一会话合并成一跳；force 覆盖本地行时间）。 */
+  function scheduleArchiveCatchUp(sessionId: string, delayMs = 1200, force = false): void {
+    if (archiveTimers.has(sessionId)) {
+      if (force) archiveTimerForce.add(sessionId);
+      return;
+    }
+    if (force) archiveTimerForce.add(sessionId);
     const scope = archiveScopeKey();
     const timer = setTimeout(() => {
       archiveTimers.delete(sessionId);
+      const forced = archiveTimerForce.delete(sessionId);
       if (scope !== archiveScopeKey()) return;
-      void catchUpArchive(sessionId);
+      enqueueArchiveCatchUp(sessionId, forced);
     }, delayMs);
     (timer as unknown as { unref?: () => void }).unref?.();
     archiveTimers.set(sessionId, timer);
+  }
+
+  /**
+   * 列表一刷新就能看见哪些持续档案「有新内容」：立刻排队补下载，
+   * 不等 15 秒兜底扫描轮到它。
+   */
+  function scheduleArchiveCatchUpForStale(): void {
+    const state = get();
+    if (state.connection.status !== 'connected') return;
+    for (const [sessionId, entry] of Object.entries(state.archives)) {
+      if (entry.mode !== 'follow' || entry.truncated === true) continue;
+      if (state.archivedIds[sessionId] === true) continue;
+      const row = state.sessions.find((item) => item.sessionId === sessionId);
+      if (row === undefined || row.archived === true) continue;
+      if (!archiveNeedsIncrement(entry, row.updatedAt, state.archiveBehind[sessionId] === true)) continue;
+      scheduleArchiveCatchUp(sessionId, 0);
+    }
   }
 
   /**
@@ -3093,6 +3159,9 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   function stopArchiveTimers(): void {
     for (const timer of archiveTimers.values()) clearTimeout(timer);
     archiveTimers.clear();
+    archiveTimerForce.clear();
+    archiveCatchUpQueue.length = 0;
+    archiveCatchUpQueued.clear();
     if (archiveSweep !== undefined) {
       clearInterval(archiveSweep);
       archiveSweep = undefined;
@@ -3100,10 +3169,10 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   }
 
   /**
-   * 兜底扫描：每 15 s 补**一个**会话（轮转）。
+   * 兜底扫描：每 15 s 把所有确实落后/截断的持续档案都送进补下载队列。
    *
-   * 为什么不是每个会话都扫：follow 的档案可能很多，而「本机订阅 + 状态帧」已经
-   * 覆盖了绝大多数情况；这一层只防「状态帧丢了 / App 刚才不在线」。
+   * 以前每轮只挑一个会话，文档里写的「60 s 轮转」在 20 多条档案时实际要
+   * 等 5 分钟以上；状态帧丢失或 App 刚回来时，角标就会挂很久。
    */
   function startArchiveSweep(): void {
     if (archiveSweep !== undefined) return;
@@ -3112,14 +3181,17 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       if (state.connection.status !== 'connected') return;
       // 状态帧丢了、后台订阅被上游关掉：每 15 s 至少对齐一次。
       reconcileArchiveLiveFollows();
-      // 截断的也要轮到：空间腾出来后 catchUpArchive() 会解除截断并接着补；
-      // 以前把 truncated 过滤掉，截断档案永远没有下一次机会。
       const ids = archiveFollowSweepIds(state.archives, state.archivedIds);
-      if (ids.length === 0) return;
-      const sessionId = ids[archiveSweepCursor % ids.length];
-      archiveSweepCursor += 1;
-      if (sessionId !== undefined) {
-        void catchUpArchive(sessionId).finally(() => reconcileArchiveLiveFollows());
+      for (const sessionId of ids) {
+        const entry = state.archives[sessionId];
+        const row = state.sessions.find((item) => item.sessionId === sessionId);
+        // 截断的也要试：空间腾出来后 catchUpArchive() 会解除截断并接着补。
+        if (
+          entry?.truncated === true ||
+          archiveNeedsIncrement(entry, row?.updatedAt, state.archiveBehind[sessionId] === true)
+        ) {
+          enqueueArchiveCatchUp(sessionId);
+        }
       }
     }, ARCHIVE_SWEEP_MS);
     (archiveSweep as unknown as { unref?: () => void }).unref?.();
@@ -3449,12 +3521,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         // 持续下载开着时，新开跑的会话/刚新建的会话也要对齐一次：以前只在
         // 刷新列表时跑 scheduleAutoFollow，项目级持续下载可能一直停在快照。
         scheduleAutoFollow();
-        scheduleArchiveCatchUp(payload.sessionId, 250);
+        scheduleArchiveCatchUp(payload.sessionId, 250, true);
       } else if (payload.running === false) {
         // 回合结束了，但 durable 的 assistant/message / turn/end 可能还在路上：
         // 先保留旁路，等真正的事件到达再替换/清除。宁可离线多显示一段「已经
         // 输出的文字」，也不要在状态帧先到时把它删掉、最后什么都没留下。
-        scheduleArchiveCatchUp(payload.sessionId);
+        scheduleArchiveCatchUp(payload.sessionId, 1200, true);
       }
       reconcileArchiveLiveFollows();
     }));
@@ -4184,6 +4256,8 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         });
         // 「持续下载全部」开着：新出现的对话自动开始存。
         scheduleAutoFollow();
+        // 列表已经能看到「有新内容」了：立刻排队补，不等 15 秒兜底扫描。
+        scheduleArchiveCatchUpForStale();
         // 列表里的 running 字段也可能是刚恢复窗口时才知道的：顺手对齐后台
         // 追更订阅（状态帧丢失时这是第二个入口）。
         reconcileArchiveLiveFollows();
@@ -4446,7 +4520,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
       // matters when the stream is already broken.
       if (opened.status === 'fulfilled' && generation === sessionGeneration) void fillFromHistory(active, id, 1200);
       // 打开会话时也补一次档案增量：从上次记到的地方接上（本机订阅只覆盖「从现在起」）。
-      if (generation === sessionGeneration) void catchUpArchive(id);
+      if (generation === sessionGeneration) void catchUpArchive(id, true);
       // 刚才离开的那条如果还在跑，切到后台追更；新开的这条不再重复订阅。
       reconcileArchiveLiveFollows();
       void get().actions.refreshQueue();

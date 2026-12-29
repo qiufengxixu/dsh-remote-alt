@@ -7347,6 +7347,61 @@ App **0.5.48**（未改）：`dsh-remote-0.5.48.apk`，76,055,642 B，SHA-256
 插件 **0.3.58**（未改）：`dsh-remote-harness-0.3.58.tgz`，213,647 B，SHA-256
 `8B06BE9B1AB5B462671CB77265A85566891C3D9464F4EBBA5C4AA734B64F8802`。
 
+### 14.220 App 0.5.54 + 插件 0.3.59：列表检测到新内容立刻补下载；关机命令强制关闭并记录执行结果（2026-12-30）
+
+用户反馈两件事：
+① 明明列表已经显示「有新内容」（6 分钟前 · 5.7 MB），却要等很久才开始下载；
+② App 设置里点「关闭电脑」没成功，要求确认设置页的几个电脑操控是否还能用。
+
+**① 补下载不及时（确认是 bug，三处叠加）。**
+
+- `refreshSessions()` 算出某些持续档案「有新内容」后，只更新角标，**没有把补下载
+  排进任务**；`startArchiveSweep()` 每 15 秒又只轮**一个**会话。持续档案有 20 多条时，
+  某一条要等 5–6 分钟才轮到——和截图里「6 分钟前」正好吻合。
+- 回合开始/结束的 `session.status` 帧触发的 `catchUpArchive()` 会先拿本地
+  `sessions` 行时间判断是否有新内容；本地列表还没刷新时行时间是旧的，于是直接返回，
+  白白错过最该补的一次。
+- 补下载没有统一队列：多条同时触发时要么漏、要么同时打满宿主。
+
+修法（`app/src/lib/store.ts`）：
+
+- `refreshSessions()` 成功后调用 `scheduleArchiveCatchUpForStale()`：所有落后的
+  持续档案立刻排队补，不等 15 秒扫描。
+- `session.status` 的 running=true/false 触发改为 `force` 检查：不看本地行时间，
+  直接向宿主确认一次；打开会话的补下载也 force。
+- 新增补下载队列：同一会话去重、最多同时 2 条、正在写/补的会话 500 ms 后重试，
+  不再丢掉「有新内容」；兜底扫描改为把所有落后/截断的持续档案送进队列。
+- 回归测试（`reliability.test.mjs` 2 条）：12 条落后档案在刷新后全部被请求且并发
+  ≤2；本地行时间未变时 running 状态仍强制检查一次。
+
+**② 关闭电脑没成功。**
+
+- 查 Windows 系统日志：23:16–23:51 只有两条 Time-Service 事件，**没有任何关机发起
+  事件（1074）**；说明 `shutdown.exe` 那一步没有真正发起关机。辅助进程本身用真实
+  Electron 可执行文件 + 一条写文件的测试命令验证过：能等待、能启动命令、能记录退出码。
+- 最可能的原因是 Windows 的 `shutdown.exe` 没带 `/f`，被桌面端正在运行的任务/其它
+  程序挡住而取消。插件 `planPower()` 现在 Windows 关机/重启都带 `/f`
+  （`/s /f /t 0`、`/r /f /t 0`）。
+- 辅助脚本增加诊断日志（插件数据目录 `host-actions.log`）：记录收到请求、helper
+  启动、命令 pid、spawn 错误、命令退出码；`waitForExit` 让电源命令先退出再结束
+  helper。若下次失败，看该文件是否有 `spawn error` / 非 0 退出码 / 根本没有请求。
+- App 设置页：三个操作都会检查返回值 `ok`；关机/重启命令发出后若 20 秒内电脑没有
+  断开，会恢复按钮并提示「可能被系统或其它程序拦下」，不再永久停在「关机中…」。
+- 回归测试：插件 `shutdown.test.mjs` 断言 `/f`、`waitForExit`；`restart.test.mjs`
+  断言诊断日志写入请求与命令；App `host-restart.test.mjs` 断言结果检查与超时定时器。
+
+**验证**：App **836/836**、`tsc --noEmit`、`expo lint` 通过；插件 **285/285**。
+辅助脚本用真实 Electron 跑无害命令，日志包含 `helper started` / `spawned` /
+`command exited code=0`。**没有真的在本机执行关机或重启**（会切断当前会话/整机）。
+本机 profile 已装插件 0.3.59（上一版备份 `.dsh-remote-harness-0.3.58.bak`），
+运行中的仍是 **0.3.58，需重启一次 DSH** 才加载新插件与日志。
+
+版本：App **0.5.54**（versionCode **265**）；APK `dsh-remote-0.5.54.apk`，
+76,067,930 B，SHA-256
+`818442B0FC98B670B943E845150C1C6ABFFE6CBEE65ACEFB8A12BEF1B4069CB6`。
+插件 **0.3.59**：`dsh-remote-harness-0.3.59.tgz`，214,221 B，SHA-256
+`A32472F005BC7A20ABA536B3C280A2D8AA582269A1DD9927B9E273ACA45278CD`。
+
 ## 15. 已知限制
 
 - 中断后重试仍失败时，App 只重试 3 次；缓存里的 `dsh-download-part-*` 会留着等同一 URL 再续（目前没有按时间清理）。

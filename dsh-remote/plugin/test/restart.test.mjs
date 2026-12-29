@@ -5,8 +5,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pairDevice, request, startHarness } from "./helpers/harness.mjs";
-import { RESTART_HELPER, createRestartController, planRestart } from "../src/net/restart.mjs";
+import { RESTART_HELPER, createRestartController, planRestart, planShutdown } from "../src/net/restart.mjs";
 
 const WINDOWS_DESKTOP = {
   platform: "win32",
@@ -196,5 +199,34 @@ test("a host without restart support rejects the route with feature-unavailable"
     assert.equal(answer.body.error.code, "feature-unavailable");
   } finally {
     await harness.close();
+  }
+});
+
+test("the controller leaves a diagnostics trail for power actions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-restart-log-"));
+  const logFile = join(dir, "host-actions.log");
+  try {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    let plan;
+    const controller = createRestartController({
+      plan: planShutdown({ platform: "win32", env: { SystemRoot: "C:\\Windows" }, cwd: "C:\\Users\\me" }),
+      label: "shutdown",
+      logFile,
+      execPath: "C:\\node\\node.exe",
+      env: {},
+      versions: { node: "24" },
+      spawnImpl: (_command, _args, options) => {
+        plan = JSON.parse(options.env.DSH_REMOTE_RESTART_PLAN);
+        return child;
+      }
+    });
+    assert.deepEqual(controller.request(), { ok: true, pending: false });
+    assert.equal(plan.logFile, logFile);
+    const text = readFileSync(logFile, "utf8");
+    assert.match(text, /request shutdown mode=shutdown/);
+    assert.match(text, /shutdown\.exe/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

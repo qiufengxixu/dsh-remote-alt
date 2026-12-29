@@ -1145,3 +1145,63 @@ test('a burst of live archive events is coalesced into one append', async () => 
   assert.equal(h.store.getState().archives.a.lastSeq, 51);
   assert.ok(fs.writes() - before <= 5, 'burst should coalesce, writes=' + (fs.writes() - before));
 });
+
+/* ---------- 列表已经显示「有新内容」时要立即排队补，不能等 15 s 轮转 ---------- */
+
+test('a refresh queues every stale followed archive at once with bounded concurrency', async () => {
+  const h = harness();
+  await h.actions.restore();
+  await tick();
+  const client = h.FakeClient.latest;
+  const ids = Array.from({ length: 12 }, (_, index) => 's' + index);
+  const calls = [];
+  let active = 0;
+  let maxActive = 0;
+  client.listSessions = async () => ({
+    items: ids.map((id) => ({ sessionId: id, title: id, updatedAt: 5000, running: false })),
+    workspaces: [],
+  });
+  client.history = async (sessionId) => {
+    calls.push(sessionId);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    active -= 1;
+    return { records: [], hasMore: false };
+  };
+  const archives = {};
+  for (const id of ids) archives[id] = { ...archiveEntry('follow'), hostUpdatedAt: 1000 };
+  h.store.setState({
+    connection: { ...h.store.getState().connection, status: 'connected' },
+    archives,
+  });
+
+  await h.actions.refreshSessions({ silent: true });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+
+  assert.deepEqual([...new Set(calls)].sort(), [...ids].sort(), 'every stale archive should be fetched');
+  assert.ok(maxActive <= 2, 'catch-up queue must cap concurrency, got ' + maxActive);
+});
+
+test('a turn status frame forces an increment check even when the cached row time is unchanged', async () => {
+  const h = harness();
+  await h.actions.restore();
+  await tick();
+  const client = h.FakeClient.latest;
+  const calls = [];
+  client.history = async (sessionId) => {
+    calls.push(sessionId);
+    return { records: [], hasMore: false };
+  };
+  h.store.setState({
+    connection: { ...h.store.getState().connection, status: 'connected' },
+    sessions: [{ sessionId: 'a', title: 'stale row', updatedAt: 1000, running: false }],
+    current: { ...h.store.getState().current, sessionId: 'other' },
+    archives: { a: { ...archiveEntry('follow'), hostUpdatedAt: 1000 } },
+  });
+
+  client.emit('status', { sessionId: 'a', running: true, active: true });
+  await new Promise((resolve) => setTimeout(resolve, 350));
+
+  assert.ok(calls.includes('a'), 'running status must force one history check');
+});

@@ -238,7 +238,8 @@ export async function createRemoteRuntime(options) {
   // "Restart DSH" from the phone. The default controller restarts this very
   // process (desktop host or CLI); tests inject a stub so they never kill
   // the test runner.
-  const restart = settings.restart ?? createRestartController({ logger });
+  const actionLog = join(paths.dir, "host-actions.log");
+  const restart = settings.restart ?? createRestartController({ logger, logFile: actionLog });
   service.restartController = restart;
 
   // "Shut down the computer" from the phone. Same detached helper, different
@@ -246,7 +247,8 @@ export async function createRemoteRuntime(options) {
   const shutdown = settings.shutdown ?? createRestartController({
     plan: planShutdown({ env: process.env }),
     logger,
-    label: "shutdown"
+    label: "shutdown",
+    logFile: actionLog
   });
   service.shutdownController = shutdown;
 
@@ -254,7 +256,8 @@ export async function createRemoteRuntime(options) {
   const reboot = settings.reboot ?? createRestartController({
     plan: planReboot({ env: process.env }),
     logger,
-    label: "reboot"
+    label: "reboot",
+    logFile: actionLog
   });
   service.rebootController = reboot;
 

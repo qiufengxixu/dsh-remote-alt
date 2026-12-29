@@ -12,8 +12,9 @@ test("Windows shuts down with the system shutdown.exe", () => {
   const plan = planShutdown({ platform: "win32", env: { SystemRoot: "C:\\Windows" }, cwd: "C:\\Users\\me" });
   assert.equal(plan.mode, "shutdown");
   assert.equal(plan.command, "C:\\Windows\\System32\\shutdown.exe");
-  assert.deepEqual(plan.args, ["/s", "/t", "0"]);
+  assert.deepEqual(plan.args, ["/s", "/f", "/t", "0"]);
   assert.deepEqual(plan.killPids, []);
+  assert.equal(plan.waitForExit, true);
   assert.ok(plan.delayMs >= 1000, "the HTTP response must have time to flush");
 });
 
@@ -42,7 +43,7 @@ test("reboot uses the matching command on each platform", () => {
   const win = planReboot({ platform: "win32", env: { SystemRoot: "C:\\Windows" }, cwd: "C:\\Users\\me" });
   assert.equal(win.mode, "reboot");
   assert.equal(win.command, "C:\\Windows\\System32\\shutdown.exe");
-  assert.deepEqual(win.args, ["/r", "/t", "0"]);
+  assert.deepEqual(win.args, ["/r", "/f", "/t", "0"]);
   const mac = planReboot({ platform: "darwin", env: {}, cwd: "/Users/me" });
   assert.equal(mac.command, "/usr/bin/osascript");
   assert.match(mac.args[1], /restart/);

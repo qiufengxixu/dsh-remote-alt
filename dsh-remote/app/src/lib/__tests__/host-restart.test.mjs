@@ -103,6 +103,11 @@ test('the restart status line is gone and the buttons sit in three rows', () => 
   assert.match(settingsSource, /Alert\.alert\('重启电脑'/);
   assert.match(settingsSource, /\{shuttingDown \? '关机中…' : '关闭电脑'\}/);
   assert.match(settingsSource, /\{rebooting \? '重启中…' : '重启电脑'\}/);
+  assert.match(settingsSource, /result\?\.ok !== true/);
+  assert.match(settingsSource, /电脑还没有关机/);
+  assert.match(settingsSource, /电脑还没有重启/);
+  assert.match(settingsSource, /shutdownTimer\.current = setTimeout/);
+  assert.match(settingsSource, /rebootTimer\.current = setTimeout/);
   const card = settingsSource.slice(settingsSource.indexOf('title="连接操作"'));
   const rePairAt = card.indexOf('重新配对');
   const disconnectAt = card.indexOf('断开连接');
