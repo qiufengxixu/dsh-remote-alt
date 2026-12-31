@@ -1205,3 +1205,84 @@ test('a turn status frame forces an increment check even when the cached row tim
 
   assert.ok(calls.includes('a'), 'running status must force one history check');
 });
+
+test('a status frame refills a hole in the open transcript from /history', async () => {
+  const h = harness();
+  await h.actions.restore();
+  await tick();
+  const client = h.FakeClient.latest;
+  const missing = {
+    type: 'assistant/message',
+    seq: 4462,
+    time: 1798697743196,
+    data: {
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: '好的，按你选择的方案执行' }],
+      },
+    },
+  };
+  client.history = async (sessionId, options) => ({
+    records: options?.maxMessages === 100 ? [{ type: 'event', event: missing }] : [],
+    hasMore: false,
+  });
+  h.store.setState({
+    connection: { ...h.store.getState().connection, status: 'connected' },
+    current: { ...h.store.getState().current, sessionId: 'a', loading: false, events: [] },
+  });
+
+  client.emit('status', { sessionId: 'a', running: true, active: true });
+  await new Promise((resolve) => setTimeout(resolve, 850));
+
+  assert.ok(
+    h.store.getState().current.events.some((event) => event.seq === 4462),
+    'the current transcript must gain the missed event',
+  );
+});
+
+test('the opening snapshot also merges the newest history page into a seeded transcript', async () => {
+  const h = harness();
+  await h.actions.restore();
+  await tick();
+  const client = h.FakeClient.latest;
+  const missing = {
+    type: 'assistant/message',
+    seq: 4462,
+    time: 1798697743196,
+    data: { message: { role: 'assistant', content: [{ type: 'text', text: '被档案漏掉的那条' }] } },
+  };
+  client.history = async (_sessionId, options) => ({
+    records: options?.maxMessages === 100 ? [{ type: 'event', event: missing }] : [],
+    hasMore: false,
+  });
+  h.store.setState({
+    connection: { ...h.store.getState().connection, status: 'connected' },
+    current: {
+      ...h.store.getState().current,
+      sessionId: 'a',
+      loading: false,
+      // An offline archive seed with plenty of messages: the tiny opening
+      // snapshot would otherwise suppress the older-history fill entirely.
+      events: Array.from({ length: 205 }, (_, index) => ({
+        type: 'assistant/message',
+        seq: index + 1,
+        time: index + 1,
+        data: {},
+      })),
+    },
+  });
+
+  client.emit('snapshot', {
+    sessionId: 'a',
+    records: [{ type: 'event', event: { type: 'assistant/message', seq: 4509, time: 2, data: {} } }],
+    cursor: 4509,
+    hasMore: true,
+    projections: { asOfSeq: 4509, values: {} },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  assert.ok(
+    h.store.getState().current.events.some((event) => event.seq === 4462),
+    'the snapshot path must heal the archive hole',
+  );
+});

@@ -18,7 +18,7 @@ import { useForegroundEpoch } from "../../hooks/use-foreground-epoch";
 import { ApprovalHistoryCard } from "./approval-history";
 import { AssistantMessage } from "./assistant-message";
 import { CommandRow } from "./command-row";
-import { WorkspaceChanges } from "./workspace-changes";
+import { QuestionAnswerCard } from "./question-answer-card";
 import { Deliverables } from "./deliverables";
 import { TodoBlock } from "./todo-block";
 import { NoticeRow } from "./notice-row";
@@ -260,8 +260,8 @@ function renderItem(
       return <ToolChips key={item.id} items={item.items} revealId={revealId ?? undefined} />;
     case "activity":
       return <ActivityGroup key={item.id} row={item} revealId={revealId ?? undefined} />;
-    case "changes":
-      return <WorkspaceChanges key={item.id} seq={item.seq} />;
+    case "question":
+      return <QuestionAnswerCard key={item.id} item={item} />;
     case "command":
       return <CommandRow key={item.id} item={item} />;
     case "deliverables":

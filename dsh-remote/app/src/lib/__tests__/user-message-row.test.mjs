@@ -18,3 +18,12 @@ test('the native selection wrapper spans the whole user row, not the content-siz
   assert.equal(list.includes('<RowHighlight key={epoch}'), false);
   assert.equal(list.includes('key={item.id + ":" + epoch}'), true);
 });
+
+test('an answered ask_user_question uses the same trailing user bubble', () => {
+  const card = readFileSync(resolve(here, '../../components/chat/question-answer-card.tsx'), 'utf8');
+  assert.match(card, /<Message from="user"/);
+  assert.match(card, /<MessageBubble\s+variant="solid"\s+align="end"/);
+  assert.match(card, /<MessageContent className="items-end">/);
+  assert.match(card, /question\.header/);
+  assert.doesNotMatch(card, /你的回答/);
+});

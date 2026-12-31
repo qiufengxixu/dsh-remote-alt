@@ -4,7 +4,7 @@
  * step list (思考 · …, 运行命令 · …, 写入 · …, 编辑 · …). Folded until you tap it;
  * a jump from the 「节点」 panel opens the block it lands in.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Pressable, View } from 'react-native';
 import { Text } from '../../../primitives/text';
 import { useResolveClassNames } from 'uniwind';
@@ -12,15 +12,6 @@ import { useResolveClassNames } from 'uniwind';
 import { useReducedMotionPreference } from '../../../hooks/use-reduced-motion';
 import { ChevronDownGlyph } from '../../../primitives/agent-icons';
 import { Disclosure } from '../../../primitives/disclosure';
-import { useSessionFiles } from '../session-files';
-import {
-  getWorkspaceChangesState,
-  getWorkspaceChangesSummary,
-  recordWorkspaceChanges,
-  setWorkspaceChangesState,
-  useWorkspaceChangesVersion,
-} from '../../../lib/workspace-changes-state';
-import { useRemoteStore } from '../../../lib/store';
 import {
   activityContains,
   activitySummary,
@@ -29,7 +20,6 @@ import {
 } from './transcript-groups';
 import { ThinkingStep } from './thinking-step';
 import { ToolChips } from './tool-chips';
-import { WorkspaceChanges } from '../workspace-changes';
 
 /** Wall-clock time the turn spent, from its steps' own timestamps. */
 function runDuration(run: ActivityRun): number | undefined {
@@ -60,16 +50,9 @@ export function ActivityGroup({ row, revealId }: { row: ActivityRun; revealId?: 
   const [manualOpen, setManualOpen] = useState<boolean | undefined>();
   const reduce = useReducedMotionPreference();
   const { color } = useResolveClassNames('text-muted');
-  const { sessionId } = useSessionFiles();
-  useWorkspaceChangesVersion();
-  // 只有文件改动、且桌面已释放快照的回合，不再留一条空的「已完成」。
-  const visibleItems = row.items.filter(
-    (member) => member.kind !== 'changes' || getWorkspaceChangesState(sessionId, member.seq) === 'available',
-  );
-  const visibleRow = useMemo(() => ({ ...row, items: visibleItems }), [row, visibleItems]);
-  const summary = useMemo(() => activitySummary(visibleRow), [visibleRow]);
-  const duration = useMemo(() => durationText(runDuration(visibleRow)), [visibleRow]);
-  const revealed = revealId !== undefined && activityContains(visibleRow, revealId);
+  const summary = useMemo(() => activitySummary(row), [row]);
+  const duration = useMemo(() => durationText(runDuration(row)), [row]);
+  const revealed = revealId !== undefined && activityContains(row, revealId);
   // 只在用户点开、或从「节点」跳过来时展开；生成过程中不自动张着。
   const open = manualOpen ?? revealed;
   const status = row.live ? '进行中' : '已完成';
@@ -77,14 +60,10 @@ export function ActivityGroup({ row, revealId }: { row: ActivityRun; revealId?: 
   const label = [meta, summary.names, summary.failed > 0 ? summary.failed + ' 个失败' : '']
     .filter(Boolean)
     .join('，');
-  const probes = row.items
-    .filter((member): member is Extract<ActivityMember, { kind: 'changes' }> => member.kind === 'changes')
-    .map((member) => <ChangesProbe key={member.id} seq={member.seq} />);
-  if (visibleItems.length === 0) return <>{probes}</>;
+  if (row.items.length === 0) return null;
 
   return (
     <View className="w-full px-4 py-1">
-      {probes}
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
@@ -105,7 +84,7 @@ export function ActivityGroup({ row, revealId }: { row: ActivityRun; revealId?: 
       {open ? (
         <Disclosure open reduce={reduce}>
           <View className="ml-1 border-l border-border pl-2">
-            {orderedMembers(visibleRow.items).map((member) => renderMember(member, revealId))}
+            {orderedMembers(row.items).map((member) => renderMember(member, revealId))}
           </View>
         </Disclosure>
       ) : null}
@@ -113,29 +92,7 @@ export function ActivityGroup({ row, revealId }: { row: ActivityRun; revealId?: 
   );
 }
 
-/** 只查询一轮改动的摘要并登记可用性；界面由 ActivityGroup / WorkspaceChanges 决定。 */
-function ChangesProbe({ seq }: { seq: number }) {
-  const { sessionId } = useSessionFiles();
-  const loadChanges = useRemoteStore((s) => s.actions.loadChanges);
-  useEffect(() => {
-    if (!sessionId || getWorkspaceChangesSummary(sessionId, seq) !== undefined) return;
-    let active = true;
-    void loadChanges(sessionId, seq)
-      .then((summary) => {
-        if (active) recordWorkspaceChanges(sessionId, seq, summary);
-      })
-      .catch(() => {
-        // 出错时保留活动块，由 WorkspaceChanges 显示重试入口。
-        if (active) setWorkspaceChangesState(sessionId, seq, 'available');
-      });
-    return () => {
-      active = false;
-    };
-  }, [sessionId, seq, loadChanges]);
-  return null;
-}
-
-/** 思考排在前面，其余（工具、文件改动）按原顺序跟在后面。 */
+/** 思考排在前面，其余（工具）按原顺序跟在后面。 */
 function orderedMembers(members: readonly ActivityMember[]): ActivityMember[] {
   return [...members].sort(
     (left, right) => Number(right.kind === 'thinking') - Number(left.kind === 'thinking'),
@@ -152,9 +109,6 @@ function renderMember(member: ActivityMember, revealId?: string) {
         active={member.item.streaming === true}
       />
     );
-  }
-  if (member.kind === 'changes') {
-    return <WorkspaceChanges key={member.id} seq={member.seq} />;
   }
   const items = member.kind === 'tools' ? member.items : [member];
   return <ToolChips key={member.id} items={items} revealId={revealId} />;

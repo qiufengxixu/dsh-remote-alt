@@ -93,6 +93,16 @@ export interface TranscriptTodo {
   progress?: number;
 }
 
+/** One question of an `ask_user_question` call and the answer the user gave. */
+export interface TranscriptQuestion {
+  id: string;
+  /** The ask_user_question card's short heading (「选择签到方案」). */
+  header?: string;
+  question: string;
+  /** Selected labels, followed by any custom free text; empty when skipped. */
+  answers: string[];
+}
+
 /** An optimistic user message that has not been confirmed by the host yet. */
 export interface TranscriptPendingUser {
   requestId: string;
@@ -183,6 +193,18 @@ export type TranscriptItem =
       time: number;
     }
   | { kind: "changes"; id: string; seq: number; time: number }
+  | {
+      /**
+       * A completed `ask_user_question`: the desktop shows the question and the
+       * answer as a card. The answer lives only in the tool result, so a
+       * transcript that renders `user/message` alone silently loses it.
+       */
+      kind: "question";
+      id: string;
+      seq?: number;
+      questions: TranscriptQuestion[];
+      time: number;
+    }
   | { kind: "deliverables"; id: string; files: { path: string; label?: string }[]; title?: string; time: number }
   | { kind: "todo"; id: string; items: TranscriptTodo[]; time: number };
 
@@ -457,6 +479,56 @@ function parseToolInput(value: unknown): unknown {
   try { return JSON.parse(value); } catch { return value; }
 }
 
+const ASK_QUESTION_TOOL = "ask_user_question";
+
+/**
+ * Extract `{ answers: [{ id, selected, custom? }] }` from an ask_user_question
+ * tool result. Some hosts prefix/suffix the JSON with text, so fall back to the
+ * first balanced brace span.
+ */
+function parseQuestionAnswers(
+  text: string | undefined,
+): { id: string; selected: string[]; custom?: string }[] | undefined {
+  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.trim());
+  } catch {
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start < 0 || end <= start) return undefined;
+    try {
+      parsed = JSON.parse(text.slice(start, end + 1));
+    } catch {
+      return undefined;
+    }
+  }
+  const record = asRecord(parsed);
+  const raw = asArray(record?.answers);
+  if (raw.length === 0) return undefined;
+  const answers: { id: string; selected: string[]; custom?: string }[] = [];
+  for (const item of raw) {
+    const entry = asRecord(item);
+    if (!entry) continue;
+    const id = asString(entry.id) ?? asString(entry.questionId) ?? "";
+    const selected = asArray(entry.selected)
+      .map((value) => asString(value)?.trim())
+      .filter((value): value is string => value !== undefined && value.length > 0);
+    const custom = asString(entry.custom)?.trim();
+    answers.push({ id, selected, ...(custom ? { custom } : {}) });
+  }
+  return answers.length > 0 ? answers : undefined;
+}
+
+function questionAnswerLines(answer: { selected: string[]; custom?: string } | undefined): string[] {
+  if (answer === undefined) return [];
+  const lines: string[] = [];
+  for (const value of [...answer.selected, ...(answer.custom ? [answer.custom] : [])]) {
+    if (value.length > 0 && !lines.includes(value)) lines.push(value);
+  }
+  return lines;
+}
+
 function eventTime(event: SessionEventLike): number {
   return asNumber(event.time) ?? asNumber(asRecord(event.data)?.time) ?? 0;
 }
@@ -578,6 +650,8 @@ interface TranscriptFold {
   approvalIndex: Map<string, number>;
   /** commandId to index in items, for command/run + command/done. */
   commandIndex: Map<string, number>;
+  /** ask_user_question callId to index in items, for its answered card. */
+  questionIndex: Map<string, number>;
   /** retryId to index in items: 同一次重试的 5 个尝试共用一行。 */
   retryIndex: Map<string, number>;
   /** A todo list is a snapshot: the latest write replaces the previous item. */
@@ -602,6 +676,7 @@ function prepareTranscript(
   const toolIndex = resume?.toolIndex ?? new Map<string, number>();
   const approvalIndex = resume?.approvalIndex ?? new Map<string, number>();
   const commandIndex = resume?.commandIndex ?? new Map<string, number>();
+  const questionIndex = resume?.questionIndex ?? new Map<string, number>();
   const retryIndex = resume?.retryIndex ?? new Map<string, number>();
   let todoIndex = resume?.todoIndex ?? -1;
   const confirmedRequests = resume?.confirmedRequests ?? new Set<string>();
@@ -667,6 +742,61 @@ function prepareTranscript(
       if (item.kind === "assistant" || item.kind === "turn") return undefined;
     }
     return undefined;
+  };
+
+  /** Build/update the visible Q&A card from an ask_user_question result. */
+  const upsertQuestionFromResult = (callId: string, text: string, time: number, seq: number | undefined): void => {
+    const index = toolIndex.get(callId);
+    const tool = index === undefined ? undefined : items[index];
+    if (tool === undefined || tool.kind !== "tool" || tool.name !== ASK_QUESTION_TOOL) return;
+    const answers = parseQuestionAnswers(text);
+    if (answers === undefined) return;
+    const input = asRecord(tool.input);
+    const rawQuestions = asArray(input?.questions);
+    const sourceQuestions = rawQuestions.length > 0
+      ? rawQuestions
+      : input !== undefined && (asString(input.question) ?? asString(input.header)) !== undefined
+        ? [input]
+        : [];
+    const questions: TranscriptQuestion[] = [];
+    for (const raw of sourceQuestions) {
+      const question = asRecord(raw);
+      if (!question) continue;
+      const id = asString(question.id) ?? "";
+      const answer = answers.find((entry) => id.length > 0 && entry.id === id)
+        ?? (sourceQuestions.length === 1 ? answers[0] : undefined);
+      const header = asString(question.header) ?? asString(question.title);
+      questions.push({
+        id: id.length > 0 ? id : "q" + (questions.length + 1),
+        ...(header !== undefined && header.trim().length > 0 ? { header } : {}),
+        question: asString(question.question) ?? asString(question.title) ?? asString(question.header) ?? "",
+        answers: questionAnswerLines(answer),
+      });
+    }
+    if (questions.length === 0) {
+      for (const answer of answers) {
+        questions.push({
+          id: answer.id.length > 0 ? answer.id : "q" + (questions.length + 1),
+          question: "",
+          answers: questionAnswerLines(answer),
+        });
+      }
+    }
+    if (questions.length === 0) return;
+    const row: TranscriptItem = {
+      kind: "question",
+      id: "question-" + callId,
+      ...(seq === undefined ? {} : { seq }),
+      questions,
+      time,
+    };
+    const existing = questionIndex.get(callId);
+    if (existing === undefined) {
+      questionIndex.set(callId, items.length);
+      items.push(row);
+    } else {
+      items[existing] = row;
+    }
   };
 
   for (const event of normalizeEvents(events)) {
@@ -743,6 +873,7 @@ function prepareTranscript(
               status: result.isError ? "error" : "ok",
               result: result.text,
             });
+            upsertQuestionFromResult(result.callId, result.text, time, asNumber(event.seq));
           }
           break;
         }
@@ -814,6 +945,7 @@ function prepareTranscript(
             images: contentParts.images,
             meta: data.meta,
           });
+          upsertQuestionFromResult(callId, text, time, asNumber(event.seq));
           break;
         }
 
@@ -1041,6 +1173,7 @@ function prepareTranscript(
     toolIndex,
     approvalIndex,
     commandIndex,
+    questionIndex,
     retryIndex,
     todoIndex,
     confirmedRequests,

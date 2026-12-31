@@ -14,11 +14,8 @@ export type ToolRun = { kind: 'tools'; id: string; items: ToolItem[] };
  */
 export type ThinkingRow = { kind: 'thinking'; id: string; item: AssistantItem };
 
-/** A workspace-changes card: it belongs to the turn's process, not the answer. */
-export type ChangeRow = Extract<TranscriptItem, { kind: 'changes' }>;
-
-/** One activity unit of a turn: a thinking block, a call, a run of calls, changes. */
-export type ActivityMember = ThinkingRow | ToolRun | ToolItem | ChangeRow;
+/** One activity unit of a turn: a thinking block, a call, or a run of calls. */
+export type ActivityMember = ThinkingRow | ToolRun | ToolItem;
 
 /**
  * Everything a turn did between two messages, merged into one collapsible
@@ -68,7 +65,7 @@ export function isThinkingOnly(item: TranscriptItem): item is AssistantItem {
 }
 
 function isActivityMember(row: TranscriptItem | ToolRun | ThinkingRow): row is ActivityMember {
-  return row.kind === 'thinking' || row.kind === 'tools' || row.kind === 'tool' || row.kind === 'changes';
+  return row.kind === 'thinking' || row.kind === 'tools' || row.kind === 'tool';
 }
 
 /**
@@ -94,7 +91,6 @@ function withoutReasoning(item: TranscriptItem): TranscriptItem[] {
 export function memberLive(member: ActivityMember): boolean {
   if (member.kind === 'thinking') return member.item.streaming === true;
   if (member.kind === 'tools') return member.items.some((call) => call.status === 'running');
-  if (member.kind === 'changes') return false;
   return member.status === 'running';
 }
 
@@ -179,7 +175,6 @@ export function activitySummary(run: ActivityRun): ActivitySummary {
       thinking += 1;
       continue;
     }
-    if (member.kind === 'changes') continue;
     const calls = member.kind === 'tools' ? member.items : [member];
     for (const call of calls) {
       tools += 1;
@@ -204,7 +199,6 @@ export function activityContains(run: ActivityRun, itemId: string): boolean {
   return run.items.some((member) => {
     if (member.id === itemId) return true;
     if (member.kind === 'thinking') return member.item.id === itemId;
-    if (member.kind === 'changes') return false;
     const calls = member.kind === 'tools' ? member.items : [member];
     return calls.some((call) => call.id === itemId || call.callId === itemId);
   });
@@ -213,12 +207,14 @@ export function activityContains(run: ActivityRun, itemId: string): boolean {
 /**
  * The rows the chat actually renders, newest first (the list is inverted).
  *
- * Process rows — the folded 「已完成，用时 …」 activity block, the
- * workspace-changes card and an answer's reasoning disclosure — are opt-in: the
+ * Process rows — the folded 「已完成，用时 …」 activity block and an answer's
+ * reasoning disclosure — are opt-in: the
  * desktop keeps them behind its detailed view, and on a phone they crowd out the
  * conversation itself. Turn separators stay opt-in too; undecided approvals are
  * answered in the blocking sheet above the composer, so they never appear
- * inline.
+ * inline. `workspace/changes` is a desktop developer-tools card; the phone has
+ * no developer-tools switch and the user does not want a file-changes card at
+ * the end of every answer, so it never reaches the chat list on any setting.
  */
 export function chatRows(
   items: readonly TranscriptItem[],
@@ -234,8 +230,7 @@ export function chatRows(
     return showProcess ? [item] : withoutReasoning(item);
   });
   const rows = groupTurnActivity(visible).reverse();
-  if (options?.showProcess === true) return rows;
-  return rows.filter((row) => row.kind !== 'activity' && row.kind !== 'changes');
+  return rows.filter((row) => row.kind !== 'changes' && (showProcess || row.kind !== 'activity'));
 }
 
 /**
@@ -277,4 +272,3 @@ export function findRowForItem(
   }
   return undefined;
 }
-

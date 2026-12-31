@@ -7402,6 +7402,197 @@ App **0.5.48**（未改）：`dsh-remote-0.5.48.apk`，76,055,642 B，SHA-256
 插件 **0.3.59**：`dsh-remote-harness-0.3.59.tgz`，214,221 B，SHA-256
 `A32472F005BC7A20ABA536B3C280A2D8AA582269A1DD9927B9E273ACA45278CD`。
 
+### 14.221 App 0.5.55：补上 ask_user_question 的历史回答卡；文件改动不再包在「已完成」里（2026-12-31）
+
+用户 2026-12-31 14:20 两张截图：
+① App 聊天里缺少电脑端显示的「我发送的内容」（对 `ask_user_question` 的回答）；
+② 末尾仍出现「已完成」，展开后显示文件改动。
+
+**① 缺少用户回答。**
+
+- 电脑端回答 `ask_user_question` 时，DSH **不会**产生 `user/message`；回答只存在
+  `tool/result` 的 JSON 里（`{"answers":[{"id","selected","custom"}]}`）。App 的转录
+  以前只把 `user/message` 当用户内容，历史问答卡被整段漏掉。
+- 截图的真实会话（session-f87422d8…）里，14:15 的用户自定义回答
+  「首次打开dsh自动签到+每3小时一次…」就在 seq 4459 的 `tool/result` 中；App 只显示
+  了随后的助手回复，没有显示这张回答卡。
+- 修法：`transcript.ts` 在收到 `ask_user_question` 的 `tool/result` 时，用对应
+  `tool/call` 的问题定义 + JSON 答案生成 `kind:"question"` 的行（选中项 + 自定义文字；
+  未回答显示「未回答」）；新增 `QuestionAnswerCard`，在消息列表里独立渲染。真实会话
+  投影验证：补出 6 张历史问答卡。
+- 离线档案同步保留 `ask_user_question` 的 `tool/call` 与含 answers 的 `tool/result`
+  （其它 tool/* 仍不进档案），否则断网回放仍会丢这段用户内容。
+
+**② 文件改动被当成过程行。**
+
+- `groupTurnActivity()` 把 `workspace/changes` 当成 `ActivityMember`，于是它在尾部
+  页面里被单独包成一条「已完成」；桌面端把它作为 `DeliverablesTail` 独立文件改动卡
+  展示，不在 turn process 块内。
+- 修法：`workspace/changes` 不再是 activity 成员，保持独立行；`ActivityGroup` 删除
+  changes 分支和 `ChangesProbe`；`WorkspaceChanges` 自己查询/缓存摘要，不可用返回 null。
+  「显示思考与工具细节」关闭时仍隐藏过程行和改动卡；开启时文件改动以独立卡片显示，
+  不再出现多余的「已完成」。
+
+验证：App **840/840**、`tsc --noEmit`、`expo lint` 通过；真实会话投影显示 6 张问答卡，
+末尾 changes 为独立行。插件无改动，仍 **0.3.59**，无需重启 DSH。
+
+版本：App **0.5.55**（versionCode **266**）；APK `dsh-remote-0.5.55.apk`，
+76,067,930 B，SHA-256
+`0ABD9619FC4A3B8BE8E9D31E58FF5B8A33A92817D7C7278464412CBDB2AD8F4E`。
+插件 **0.3.59**（未改）：`dsh-remote-harness-0.3.59.tgz`，214,221 B，SHA-256
+`A32472F005BC7A20ABA536B3C280A2D8AA582269A1DD9927B9E273ACA45278CD`。
+
+### 14.222 App 0.5.56：补齐实时流漏掉的当前会话事件；彻底隐藏文件改动卡（2026-12-31）
+
+用户反馈 0.5.55「两个问题都没修复」，截图显示：
+① App 里 14:11 的助手消息后直接跳到 14:16 的消息，电脑端/user-answer 的
+「签到改成哪种方案」回答和 14:15:43 的助手确认都看不到；
+② 0.5.55 去掉了「已完成」标题，但末尾仍显示「文件改动（2）」卡片，用户要求的是
+**整张卡片都不要**。
+
+**① 0.5.55 只补了卡片渲染，事件本身没到 App。**
+
+- 对比真实会话文件：seq **4458–4468**（`ask_user_question` 调用、用户回答
+  `tool/result`、14:15:43 的 `assistant/message`）都在电脑端日志里；App 当前
+  transcript 却只有 seq 4457 和 4469 之后的事件——**中间漏了一段**。所以 0.5.55
+  生成的问答卡、以及 4462 那条助手消息，都没有材料可显示。
+- 根因是当前会话的实时转录只在**重开/重连**时用 snapshot 或 /history 补齐；实时
+  SSE 在 App 息屏/切后台期间可能进程还在、事件却没送到 JS（或者在桌面端回答问题的
+  几分钟里漏帧）。回前台 `resume()` 只在订阅被判死时才重新抓当前会话，回合状态帧
+  也只补档案、不补当前对话，于是中间的空洞永久留在屏幕上。
+- 修法：`store.ts` 新增 `scheduleCurrentHistorySync()`。在当前会话出现以下时机后
+  读取 `/history`（100 条）并 `applyHistoryTail()` 合并：
+  - App 回前台 `resume()`；
+  - 当前会话的 `session.status` running=true / false（600 ms / 1.2 s 后）；
+  - 当前会话的 `question.resolved`（300 ms 后）。
+  合并按 seq 去重，不覆盖已有事件，也不会改动 todo/team 等 projection。
+- 回归测试：`reliability.test.mjs` 新增「status 帧把漏掉的 seq 4462 从 /history
+  补进当前 transcript」。
+
+**② 文件改动卡整张移除。**
+
+- 桌面端的文件改动卡属于 `developerTools.enabled`；App 没有对应开关，之前把
+  `workspace/changes` 展示在每轮结尾，用户明确不接受。0.5.56 起 `chatRows()` 无条件
+  过滤 `changes` 行，并删除 `workspace-changes.tsx` / `workspace-changes-state.ts`
+  及消息列表的渲染分支；只保留 `deliverables/presented` 的「交付文件」。
+- 回归测试同步改：真实会话投影里 `changes` 行数为 0，6 张问答卡仍在；
+  `workspace-changes.test.mjs` 断言聊天列表里不再出现 WorkspaceChanges。
+
+验证：App **840/840**、`tsc --noEmit`、`expo lint` 通过；用真实会话
+session-f87422d8… 投影确认 seq 4462 在、问答卡 6 张、changes 行 0。插件无改动，
+仍 **0.3.59**，无需重启 DSH。
+
+版本：App **0.5.56**（versionCode **267**）；APK `dsh-remote-0.5.56.apk`，
+76,063,834 B，SHA-256
+`E18F0BE172A24A162EB82530DA81D94D6C71EC03422B747C80C7DF1567004879`。
+插件 **0.3.59**（未改）：`dsh-remote-harness-0.3.59.tgz`，214,221 B，SHA-256
+`A32472F005BC7A20ABA536B3C280A2D8AA582269A1DD9927B9E273ACA45278CD`。
+
+### 14.223 App 0.5.57：打开会话时强制合并最近历史，修复离线档案有空洞（2026-12-31）
+
+用户反馈 0.5.56 仍有问题一（截图中 14:11 后直接 14:16，14:15 的回答与助手确认仍缺）。
+
+**根因（0.5.56 还漏掉的路径）**
+
+- 用户这条会话是「持续下载」档案，`archiveFresh` 为真：打开会话时 App 先用本地档案
+  铺第一屏，再向宿主只请求 **`maxMessages: 1` 的小快照**。
+- 档案本身在实时流漏帧时也缺了 seq 4458–4468；小快照只含最后一条消息（seq 4509），
+  无法补洞。
+- `applySnapshot()` 里原本只有在 `loaded < 200 条消息` 时才调用 `loadOlderHistory()`；
+  档案里已有 200+ 条消息时这个补历史被跳过，于是档案的空洞永久保留。0.5.56 的
+  `scheduleCurrentHistorySync()` 只在回前台、状态帧、question.resolved 时触发，
+  **没有在打开会话收到 snapshot 时触发**。
+
+**修法**
+
+- `applySnapshot()`：当前会话收到的 snapshot 很小（<200 条消息），但现有转录已有
+  ≥200 条消息（典型就是档案种子）时，立即 `scheduleCurrentHistorySync(0)`，读取最近
+  100 条消息的 `/history` 并 `applyHistoryTail()` 合并。历史按 seq 去重，能补回档案
+  缺的 4458–4468。
+- 0.5.56 的其它触发点（resume、status、question.resolved）保持；0.5.56 的问答卡、
+  档案保留 ask_user_question 事件、文件改动卡整张移除都保留。
+- 回归测试：`reliability.test.mjs` 新增「205 条档案种子 + 1 条小快照时，snapshot
+  会拉最近 100 条历史并把 seq 4462 补进来」；原有「失败不强重试」「正常流不额外
+  请求」仍通过。
+
+验证：App **841/841**、`tsc --noEmit`、`expo lint` 通过；插件无改动，仍 **0.3.59**，
+无需重启 DSH。
+
+版本：App **0.5.57**（versionCode **268**）；APK `dsh-remote-0.5.57.apk`，
+76,063,834 B，SHA-256
+`8755C00F93001922C2CF781A597A9D1BF72D652AD9360FEDF413517BAFAA3901`。
+插件 **0.3.59**（未改）：`dsh-remote-harness-0.3.59.tgz`，214,221 B，SHA-256
+`A32472F005BC7A20ABA536B3C280A2D8AA582269A1DD9927B9E273ACA45278CD`。
+
+### 14.224 App 0.5.58 + 插件 0.3.60：修历史翻页边界丢事件（beforeSeq 语义错位）（2026-12-31）
+
+用户反馈 0.5.57 仍未修好，并说删掉旧档案重新下载后依然缺 14:15 的回答。
+
+**真正根因：历史翻页的 `beforeSeq` 语义与 DSH 相反，每翻一页丢一条事件。**
+
+- 手机/插件协议里 `beforeSeq` 是**包含式**：客户端拿到本页最早 seq=B，下一翻传
+  `B - 1`，希望拿到 `≤ B - 1`。
+- DSH 0.4 的 `sessionController.events` / `paginate()` 把 `beforeSeq` 当**排他上界**
+  （`seq < beforeSeq`）。插件 `bridge.history()` 原先把客户端值**原样**传给 DSH，并在
+  自己的多页循环里也用 `minSeq - 1`，于是每个页边界都跳过一条事件。
+- 这条会话一页 256 KB 的历史裁剪（`fitNewestRecords`）把最新页裁到从 14:16 左右
+  开始，下一边界正好落在 14:15 的问答附近；`beforeSeq - 1` 再传给排他 API，事件被
+  跳过，所以回答卡、`tool/result` 和 14:15:43 的助手消息永远进不了 App。删档重下也
+  会在同一页边界丢掉同一个 seq（模拟确认：修前缺 4462，修后包含）。
+
+**修法**
+
+- 插件 `src/dsh/bridge.mjs`：对客户端（包含式）的 `beforeSeq` 先 `+1` 再交给 DSH
+  （排他式）；插件内部翻页改为 `before = minSeq`（不是 `minSeq - 1`）。兼容旧 App：
+  手机协议不变。
+- App `store.ts`：`syncCurrentHistory()` 改为最多翻 3 页（每页 100 条消息 / 256 KB
+  裁剪），按 seq 合并；这种 256 KB 裁剪的新一页可能从漏洞之后开始，单页永远补不全。
+  打开快照、回前台、状态帧、question.resolved 都走这个分页补齐。
+- 直接对真实会话模拟 `fitNewestRecords` + 翻页：修前 `has4462=false`，修后
+  `has4462=true`；会话问答卡 6 张、`hasQuestion/tool-result` 均保留。
+- 回归测试：插件 `bridge-dsh03.test.mjs` 新增「客户端的 inclusive beforeSeq 转成宿主
+  exclusive 上界，跨页不跳 seq」；App `reliability.test.mjs` 的 3 个补洞用例继续通过。
+
+验证：App **841/841**、`tsc --noEmit`、`expo lint` 通过；插件 **286/286**。
+本机 profile 已装插件 0.3.60（上一版备份 `.dsh-remote-harness-0.3.59.bak`），
+**本次插件有改动，需重启一次 DSH**（旧 0.3.59 没有 beforeSeq 修复）。
+
+版本：App **0.5.58**（versionCode **269**）；APK `dsh-remote-0.5.58.apk`，
+76,067,930 B，SHA-256
+`803C6A42D7623E87649C9D6113AE8322F59CE0CF5522CF7F050DB779BCC409E8`。
+插件 **0.3.60**：`dsh-remote-harness-0.3.60.tgz`，214,438 B，SHA-256
+`0BABDB37B126C1B90982F6B6773AB31847B514B7EDB032EC778EF65CD88B1AC6`。
+
+### 14.225 App 0.5.59：问答回答改成和普通用户消息一致的右侧气泡，并显示提问标题（2026-12-31）
+
+用户反馈 0.5.58 后内容终于出现，但：
+① 样式是单独的灰色「你的回答」卡片，和 App 里其它自己发送的消息气泡完全不一样；
+② 内容与电脑端不一致（电脑端顶部有提问标题「选择签到方案」）。
+
+修法：
+
+- `TranscriptQuestion` 新增 `header`，从 `ask_user_question` 的
+  `question.header / question.title` 带入。
+- `QuestionAnswerCard` 不再使用灰色卡片和「你的回答」标题，改为与
+  `UserMessageRow` 同一套结构：`<Message from="user">` +
+  `<MessageContent className="items-end">` +
+  `<MessageBubble variant="solid" align="end" …>`，答案用
+  `MessageBubbleText selectable`，底部显示时间。
+- 气泡内按电脑端顺序显示：提问标题（「选择签到方案」）、问题正文、回答；
+  未回答仍显示「未回答」。
+- 回归测试：`user-message-row.test.mjs` 增加问答气泡样式断言；
+  `transcript.test.ts` 的问答用例覆盖 `header`，并新增「两批不同的问题/回答各自
+  生成自己的标题和内容」用例——问答文本完全来自电脑端事件，不是固定文案。
+
+验证：App **842/842**、`tsc --noEmit`、`expo lint` 通过；插件无改动，仍 **0.3.60**
+（本机运行中的也是 0.3.60），不需要再重启 DSH。
+
+版本：App **0.5.59**（versionCode **270**）；APK `dsh-remote-0.5.59.apk`，
+76,067,930 B，SHA-256
+`D4B2E94FAAB39FF24F36F36ECD4C6B1FAE25B1DDF4B6792BEF5AC6EBDB2A53A5`。
+插件 **0.3.60**（未改）：`dsh-remote-harness-0.3.60.tgz`，214,438 B，SHA-256
+`0BABDB37B126C1B90982F6B6773AB31847B514B7EDB032EC778EF65CD88B1AC6`。
+
 ## 15. 已知限制
 
 - 中断后重试仍失败时，App 只重试 3 次；缓存里的 `dsh-download-part-*` 会留着等同一 URL 再续（目前没有按时间清理）。

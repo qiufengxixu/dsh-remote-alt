@@ -722,7 +722,12 @@ export class DshBridge {
     // request used to come back as 395).
     const chunk = Math.max(1, Math.min(want, 100));
     let collected = [];
-    let before = Number.isInteger(query.beforeSeq) ? query.beforeSeq : undefined;
+    // The phone protocol calls beforeSeq an inclusive upper bound (it sends
+    // `oldestSeq - 1`). DSH's session history treats beforeSeq as an exclusive
+    // bound (`seq < beforeSeq`). Passing the value straight through skipped the
+    // boundary event on every page — that is how an answered question and the
+    // assistant reply right after it disappeared from a trimmed page.
+    let before = Number.isInteger(query.beforeSeq) ? query.beforeSeq + 1 : undefined;
     let more = true;
     let guard = 0;
     let lastHasMore = false;
@@ -737,8 +742,10 @@ export class DshBridge {
       collected = mergeRecords(page.records, collected);
       const seqs = page.records.map(recordSeq).filter((value) => value !== undefined);
       const minSeq = seqs.length > 0 ? Math.min(...seqs) : undefined;
-      const next = (minSeq !== undefined ? minSeq : page.cursor) - 1;
-      if (!Number.isInteger(next) || next < 0 || next === before) break;
+      // `before` is already the host-exclusive bound: the next page must be
+      // `< minSeq`, not `<= minSeq - 1`.
+      const next = minSeq !== undefined ? minSeq : page.cursor;
+      if (!Number.isInteger(next) || next <= 0 || next === before) break;
       before = next;
       more = page.hasMore;
     }

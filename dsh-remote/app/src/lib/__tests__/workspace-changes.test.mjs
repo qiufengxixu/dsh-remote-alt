@@ -26,20 +26,10 @@ test('archive seeding and offline replay drop workspace/changes events', () => {
   );
 });
 
-test('the file-changes card is hidden while loading or when the snapshot is unavailable', () => {
-  const card = read('src/components/chat/workspace-changes.tsx');
-  assert.match(card, /if \(!summary \|\| summary\.unavailable\) return null/);
-  assert.doesNotMatch(card, /此历史改动快照已在桌面释放/);
-});
-
-test('an activity block with only an unavailable changes card is hidden', () => {
-  const group = read('src/components/chat/beautiful/activity-group.tsx');
-  assert.match(group, /getWorkspaceChangesState\(sessionId, member\.seq\) === 'available'/);
-  assert.match(group, /if \(visibleItems\.length === 0\) return <>\{probes\}<\/>/);
-  assert.match(group, /function ChangesProbe/);
-  const state = read('src/lib/workspace-changes-state.ts');
-  assert.match(state, /export function recordWorkspaceChanges/);
-  assert.match(state, /setWorkspaceChangesState/);
-  const card = read('src/components/chat/workspace-changes.tsx');
-  assert.match(card, /recordWorkspaceChanges\(sessionId, seq, s\)/);
+test('file changes never reach the chat list, whatever the process setting', () => {
+  const group = read('src/components/chat/beautiful/transcript-groups.ts');
+  assert.match(group, /row\.kind !== 'changes' && \(showProcess \|\| row\.kind !== 'activity'\)/);
+  const list = read('src/components/chat/message-list.tsx');
+  assert.doesNotMatch(list, /WorkspaceChanges/);
+  assert.doesNotMatch(list, /workspace-changes/);
 });

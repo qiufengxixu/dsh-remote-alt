@@ -992,6 +992,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
   let sessionOpenedAt = 0;
   let pollTick = 0;
   let pollInFlight = false;
+  let currentHistoryTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Any frame from the host proves the live channel still delivers.
@@ -1049,6 +1050,67 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         },
       };
     });
+  }
+
+  /**
+   * Re-read the current transcript tail after a fragile moment.
+   *
+   * A live subscription can look open while Android suspended the app and the
+   * frames for a few minutes never reached JS (the user answered an
+   * ask_user_question on the desktop during that gap). The snapshot only
+   * arrives on reopen, so without this the phone keeps a hole in the middle of
+   * the conversation forever. Merge a fresh /history page into what is shown.
+   */
+  async function syncCurrentHistory(active: RemoteClient, sessionId: string): Promise<void> {
+    const collected: SessionEvent[] = [];
+    let before: number | undefined;
+    let lastCursor: number | null | undefined;
+    let lastHasMore = false;
+    // The plugin caps one response at 256 KB and returns a newest suffix with
+    // hasMore. Walking back a few pages is required: the newest suffix can start
+    // after the very event that was missed.
+    for (let pageNo = 0; pageNo < 3; pageNo += 1) {
+      let page: HistoryPage;
+      try {
+        page = await active.history(sessionId, {
+          maxMessages: 100,
+          ...(before === undefined ? {} : { beforeSeq: before }),
+        });
+      } catch {
+        break;
+      }
+      if (client !== active || get().current.sessionId !== sessionId) return;
+      const records = replaceEvents(page?.records ?? []);
+      if (records.length === 0) break;
+      collected.push(...records);
+      lastCursor = page.cursor;
+      lastHasMore = page.hasMore === true;
+      const minSeq = historyBoundary(records, page.cursor);
+      if (!lastHasMore || typeof minSeq !== 'number' || minSeq <= 1) break;
+      before = minSeq - 1;
+    }
+    if (collected.length === 0) return;
+    const merged = mergeEventLists(collected, []);
+    applyHistoryTail(sessionId, {
+      records: merged.map((event) => ({ type: 'event', event })),
+      cursor: lastCursor,
+      hasMore: lastHasMore,
+    });
+  }
+
+  function scheduleCurrentHistorySync(delayMs = 1200): void {
+    const active = client;
+    const sessionId = get().current.sessionId;
+    if (active === null || sessionId === undefined) return;
+    if (currentHistoryTimer !== undefined) clearTimeout(currentHistoryTimer);
+    currentHistoryTimer = setTimeout(() => {
+      currentHistoryTimer = undefined;
+      if (client !== active || get().current.sessionId !== sessionId) return;
+      // The open flow fills the first screen itself; never cut that short.
+      if (get().current.loading === true) return;
+      void syncCurrentHistory(active, sessionId).catch(() => undefined);
+    }, delayMs);
+    (currentHistoryTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   async function pollSessionOnce(): Promise<void> {
@@ -1223,14 +1285,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     if (get().current.loading !== true) return;
     await new Promise<void>((resolve) => setTimeout(resolve, graceMs));
     if (client !== active || get().current.sessionId !== sessionId || get().current.loading !== true) return;
-    let page: HistoryPage | undefined;
-    try {
-      page = await active.history(sessionId, { maxMessages: INITIAL_PAGE_MESSAGES });
-    } catch {
-      return;
-    }
-    if (page === undefined || client !== active || get().current.sessionId !== sessionId) return;
-    applyHistoryTail(sessionId, page);
+    await syncCurrentHistory(active, sessionId).catch(() => undefined);
   }
 
   function detachClient(): void {
@@ -2001,6 +2056,19 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     // (the last turn). So the first screenful is built here — the same paging one
     // 「加载更早」 tap does, run once in the background — instead of trusting the
     // page size on `open`.
+    //
+    // A fresh archive seed deliberately asks for a one-message snapshot. If the
+    // archive itself has a hole (the live stream lost frames while the app was
+    // suspended), that tiny snapshot cannot heal it and the seed count also
+    // suppresses the older-page fill. Always merge the newest /history page for
+    // the session that is actually on screen.
+    if (
+      get().current.sessionId === snapshot.sessionId &&
+      countMessageEvents(records) < INITIAL_PAGE_MESSAGES &&
+      countMessageEvents(get().current.events) >= INITIAL_PAGE_MESSAGES
+    ) {
+      scheduleCurrentHistorySync(0);
+    }
     const loaded = countMessageEvents(get().current.events);
     const state = get().current;
     // One attempt per opened session, and never after a failure: without this a
@@ -3522,11 +3590,13 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
         // 刷新列表时跑 scheduleAutoFollow，项目级持续下载可能一直停在快照。
         scheduleAutoFollow();
         scheduleArchiveCatchUp(payload.sessionId, 250, true);
+        if (payload.sessionId === get().current.sessionId) scheduleCurrentHistorySync(600);
       } else if (payload.running === false) {
         // 回合结束了，但 durable 的 assistant/message / turn/end 可能还在路上：
         // 先保留旁路，等真正的事件到达再替换/清除。宁可离线多显示一段「已经
         // 输出的文字」，也不要在状态帧先到时把它删掉、最后什么都没留下。
         scheduleArchiveCatchUp(payload.sessionId, 1200, true);
+        if (payload.sessionId === get().current.sessionId) scheduleCurrentHistorySync(1200);
       }
       reconcileArchiveLiveFollows();
     }));
@@ -3594,7 +3664,12 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
     offs.push(
       next.on('questionResolved', (resolved) => {
         if (typeof resolved?.id !== 'string') return;
+        const currentId = get().current.sessionId;
+        const affectsCurrent =
+          (currentId !== undefined && get().current.pendingQuestions.some((question) => question.id === resolved.id)) ||
+          get().questions.some((question) => question.id === resolved.id && (!question.sessionId || question.sessionId === currentId));
         resolveQuestionById(resolved.id);
+        if (affectsCurrent) scheduleCurrentHistorySync(300);
       }),
     );
 
@@ -3992,6 +4067,7 @@ export const useRemoteStore = create<RemoteState>()((set, get) => {
           await reopenAfterReconnect(sessionId);
         }
         const sessionsRefreshed = get().actions.refreshSessions();
+        if (sessionId) scheduleCurrentHistorySync(0);
         // Returning to the app is the moment a prompt asked while the screen was
         // off becomes visible again; one cheap pair of GETs keeps the phone able
         // to answer whatever the desktop is still waiting on.

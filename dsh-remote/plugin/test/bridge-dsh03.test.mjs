@@ -190,6 +190,51 @@ test('ordinary sessions and older hosts keep the plain session address', async (
   assert.deepEqual(oldRequests[0].address, { kind: 'session', sessionId: 'old-child' });
 });
 
+test('history adapts the phone inclusive beforeSeq to the host exclusive bound', async () => {
+  const requests = [];
+  const bridge = makeBridge({});
+  bridge.controller = {
+    async list() {
+      return { items: [{ sessionId: 'page-test', origin: 'session' }] };
+    },
+    async events(request) {
+      requests.push(request);
+      if (request.beforeSeq === undefined) {
+        return {
+          records: [18, 19].map((seq) => ({
+            type: 'event',
+            event: { type: 'user/message', seq, data: { source: { kind: 'user' } } },
+          })),
+          cursor: 19,
+          hasMore: true,
+        };
+      }
+      if (request.beforeSeq === 18) {
+        return {
+          records: [16, 17].map((seq) => ({
+            type: 'event',
+            event: { type: 'user/message', seq, data: { source: { kind: 'user' } } },
+          })),
+          cursor: 17,
+          hasMore: false,
+        };
+      }
+      return { records: [], cursor: 0, hasMore: false };
+    }
+  };
+
+  const page = await bridge.history('page-test', { maxMessages: 10 });
+  assert.equal(requests[0].beforeSeq, undefined);
+  // The next page must be `< 18` (host exclusive), not `<= 17`, otherwise
+  // seq 17 is skipped at the page boundary.
+  assert.equal(requests[1].beforeSeq, 18);
+  assert.deepEqual(page.records.map((record) => record.event.seq), [16, 17, 18, 19]);
+
+  const inclusive = await bridge.history('page-test', { maxMessages: 10, beforeSeq: 9 });
+  assert.equal(requests.at(-1).beforeSeq, 10, 'phone sends 9 to mean <= 9');
+  assert.equal(inclusive.hasMore, false);
+});
+
 test('subagent follow opens with the durable parent address', async () => {
   const followRequests = [];
   const bridge = makeBridge({});

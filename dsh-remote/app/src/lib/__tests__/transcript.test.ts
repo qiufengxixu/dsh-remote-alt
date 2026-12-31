@@ -925,3 +925,122 @@ test("malformed command events never break the transcript", () => {
   assert.deepEqual(kinds(items), ["command"]);
   assert.equal(items[0]?.kind === "command" && items[0].name, "command");
 });
+
+test("an ask_user_question answer becomes a visible question card", () => {
+  const items = buildTranscript(
+    events(
+      ev("tool/call", {
+        callId: "q-call",
+        name: "ask_user_question",
+        arguments: JSON.stringify({
+          questions: [{
+            id: "checkin_choice",
+            header: "选择签到方案",
+            question: "签到改成哪种方案？你选好我就动手。",
+            options: [{ label: "方案一" }, { label: "方案二" }],
+          }],
+        }),
+      }, 1000),
+      ev("tool/result", {
+        message: {
+          role: "tool",
+          source: { kind: "tool", callId: "q-call" },
+          content: [{ type: "text", text: JSON.stringify({
+            answers: [{
+              id: "checkin_choice",
+              selected: [],
+              custom: "首次打开dsh自动签到+每3小时一次",
+            }],
+          }) }],
+        },
+      }, 2000),
+    ),
+  );
+  assert.deepEqual(kinds(items), ["tool", "question"]);
+  const row = items[1];
+  assert.equal(row?.kind, "question");
+  if (row?.kind !== "question") return;
+  assert.equal(row.time, 2000);
+  assert.deepEqual(row.questions, [{
+    id: "checkin_choice",
+    header: "选择签到方案",
+    question: "签到改成哪种方案？你选好我就动手。",
+    answers: ["首次打开dsh自动签到+每3小时一次"],
+  }]);
+});
+
+test("selected options and custom text both appear; skipped questions say so", () => {
+  const items = buildTranscript(
+    events(
+      ev("tool/call", {
+        callId: "q2",
+        name: "ask_user_question",
+        arguments: JSON.stringify({ questions: [
+          { id: "a", question: "选哪个？" },
+          { id: "b", question: "还有补充吗？" },
+        ] }),
+      }, 1000),
+      ev("tool/result", {
+        message: {
+          role: "tool",
+          source: { kind: "tool", callId: "q2" },
+          content: [{ type: "text", text: JSON.stringify({ answers: [
+            { id: "a", selected: ["方案二"], custom: "再加一句" },
+            { id: "b", selected: [] },
+          ] }) }],
+        },
+      }, 2000),
+    ),
+  );
+  const row = items.find((item) => item.kind === "question");
+  if (!row || row.kind !== "question") {
+    assert.fail("expected a question card");
+    return;
+  }
+  assert.deepEqual(row.questions.map((question) => question.answers), [["方案二", "再加一句"], []]);
+});
+
+test("ordinary tool results never become question cards", () => {
+  const items = buildTranscript(
+    events(
+      ev("tool/call", { callId: "t1", name: "read", arguments: "{}" }, 1000),
+      ev("tool/result", {
+        message: {
+          role: "tool",
+          source: { kind: "tool", callId: "t1" },
+          content: [{ type: "text", text: "{\"answers\":[]}" }],
+        },
+      }, 2000),
+    ),
+  );
+  assert.deepEqual(kinds(items), ["tool"]);
+});
+
+test("different ask_user_question batches keep their own headers and answers", () => {
+  const call = (callId: string, id: string, header: string, question: string) =>
+    ev("tool/call", {
+      callId,
+      name: "ask_user_question",
+      arguments: JSON.stringify({ questions: [{ id, header, question }] }),
+    }, 1000);
+  const result = (callId: string, id: string, text: string) =>
+    ev("tool/result", {
+      message: {
+        role: "tool",
+        source: { kind: "tool", callId },
+        content: [{ type: "text", text: JSON.stringify({ answers: [{ id, selected: [], custom: text }] }) }],
+      },
+    }, 2000);
+  const items = buildTranscript(events(
+    call("q1", "a", "第一问", "问题一"),
+    result("q1", "a", "第一次回答"),
+    call("q2", "b", "第二问", "问题二"),
+    result("q2", "b", "完全不同的第二次回答"),
+  ));
+  const cards = items.filter((item) => item.kind === "question");
+  assert.equal(cards.length, 2);
+  if (cards[0]?.kind !== "question" || cards[1]?.kind !== "question") return;
+  assert.deepEqual(cards.map((card) => card.questions[0].header), ["第一问", "第二问"]);
+  assert.deepEqual(cards.map((card) => card.questions[0].question), ["问题一", "问题二"]);
+  assert.deepEqual(cards.map((card) => card.questions[0].answers), [["第一次回答"], ["完全不同的第二次回答"]]);
+});

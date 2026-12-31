@@ -122,7 +122,7 @@ test('a mid-turn answer stays after the turn\u2019s single activity block', () =
   assert.deepEqual(block.items.map((member) => member.kind), ['thinking', 'tools', 'thinking', 'tools']);
 });
 
-test('workspace changes ride inside the turn\u2019s activity block', () => {
+test('workspace changes are a standalone card, never wrapped in the activity block', () => {
   const rows = groupTurnActivity([
     userMessage('u1'),
     thinking('t1'),
@@ -130,10 +130,10 @@ test('workspace changes ride inside the turn\u2019s activity block', () => {
     answer('a1'),
     userMessage('u2'),
   ]);
-  assert.deepEqual(rows.map((row) => row.kind), ['user', 'activity', 'assistant', 'user']);
+  assert.deepEqual(rows.map((row) => row.kind), ['user', 'activity', 'changes', 'assistant', 'user']);
   const block = rows[1];
   if (block.kind !== 'activity') return;
-  assert.deepEqual(block.items.map((member) => member.kind), ['thinking', 'changes']);
+  assert.deepEqual(block.items.map((member) => member.kind), ['thinking']);
 });
 
 test('a turn without thinking or tool calls produces no activity row', () => {
@@ -242,7 +242,8 @@ test('chatRows hides the process rows the desktop keeps in its detailed view', (
 
   // Default: messages only, newest first (the list is inverted).
   assert.deepEqual(chatRows(input).map((row) => row.kind), ['assistant', 'user', 'assistant', 'user']);
-  // Opted in: one folded activity line per turn (thinking + calls + changes).
+  // Opted in: one folded activity line per turn. File changes never appear in
+  // the chat (desktop developer-tools card only), so the tail is just answers.
   assert.deepEqual(chatRows(input, { showProcess: true }).map((row) => row.kind), [
     'assistant',
     'user',

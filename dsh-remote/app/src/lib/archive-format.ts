@@ -259,6 +259,8 @@ function filePlaceholder(block: Record<string, unknown>): unknown {
  * - `turn/start`、`turn/end`：很小，但离线回放要靠它们画每轮的分隔和耗时；
  * - `deliverables/presented`：交付文件卡片（只有路径和说明，很小）；文件内容仍不存，
  *   但离线回放要能看到「交付文件」和文件名，不能把整张卡片丢掉；
+ * - `ask_user_question` 的 `tool/call` 与带 answers 的 `tool/result`：用户回答只
+ *   存在这个工具结果里，不保留就会在离线档案里丢掉「我发的内容」；
  * - 其它（tool/*、command/*、job/*、step/*、request/header、approval、todo…）全部不存。
  *
  * 读旧档案不受影响：这些事件的形状和以前一样，只是新档案里不再有它们。
@@ -376,6 +378,30 @@ function isOwnUserMessage(data: Record<string, unknown>): boolean {
   return record?.kind === 'user';
 }
 
+/** 只保留 ask_user_question 的调用和答案，其它工具结果照旧不进档案。 */
+function isAskQuestionArchiveEvent(event: Record<string, unknown>): boolean {
+  const data = asRecord(event.data) ?? {};
+  if (event.type === 'tool/call') return data.name === 'ask_user_question';
+  if (event.type !== 'tool/result') return false;
+  const message = asRecord(data.message);
+  for (const raw of Array.isArray(message?.content) ? message.content : []) {
+    const block = asRecord(raw);
+    if (block === undefined) continue;
+    const text = typeof block.text === 'string'
+      ? block.text
+      : typeof block.value === 'string' ? block.value : '';
+    if (!text.includes('"answers"')) continue;
+    try {
+      const parsed = JSON.parse(text);
+      const answers = asRecord(parsed)?.answers;
+      if (Array.isArray(answers) && answers.length > 0) return true;
+    } catch {
+      // Not a question answer payload.
+    }
+  }
+  return false;
+}
+
 /**
  * 事件 -> 可以进档案的副本（先砍掉看不见的部分）；`null` 表示这条根本不存。
  *
@@ -388,7 +414,7 @@ export function trimEventForArchive(
   images?: ArchiveImageMap | null,
 ): Record<string, unknown> | null {
   if (!isRecord(event) || typeof event.type !== 'string' || event.type.length === 0) return null;
-  if (!KEPT_EVENT_TYPES.has(event.type)) return null;
+  if (!KEPT_EVENT_TYPES.has(event.type) && !isAskQuestionArchiveEvent(event)) return null;
 
   const data = asRecord(event.data) ?? {};
   if (event.type === 'user/message') {

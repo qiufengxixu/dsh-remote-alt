@@ -340,6 +340,40 @@ test('每轮注入的上下文和工具事件都不进档案，turn 边界的留
   assert.ok(scrubEventForArchive({ type: 'turn/end', seq: 8, data: { turn: 1, reason: { kind: 'completed' } } }) !== null);
 });
 
+test('ask_user_question 的调用与回答留在档案里，离线也能看到我发过的回答', () => {
+  const call = {
+    type: 'tool/call',
+    seq: 10,
+    data: {
+      callId: 'q1',
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: [{ id: 'pick', question: '选哪个？' }] }),
+    },
+  };
+  const result = {
+    type: 'tool/result',
+    seq: 11,
+    data: {
+      message: {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'q1' },
+        content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'pick', selected: [], custom: '方案二' }] }) }],
+      },
+    },
+  };
+  assert.ok(scrubEventForArchive(call) !== null, 'the question must survive');
+  assert.ok(scrubEventForArchive(result) !== null, 'the answer must survive');
+  assert.equal(
+    scrubEventForArchive({
+      type: 'tool/result',
+      seq: 12,
+      data: { message: { content: [{ type: 'text', text: '{"answers":[]}' }] } },
+    }),
+    null,
+    'an empty answer payload is not a user answer',
+  );
+});
+
 test('交付文件事件保留，离线也能看到文件卡片', () => {
   const presented = {
     type: 'deliverables/presented',
